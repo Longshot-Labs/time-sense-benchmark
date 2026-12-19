@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from timesense import grade
+from timesense.cases import sha
 
 
 class ProGradeTests(unittest.TestCase):
@@ -15,7 +16,7 @@ class ProGradeTests(unittest.TestCase):
             root = Path(tmp)
             subprocess.run(["git", "init", "-q", root / "repo"], check=True)
             (root / "config.json").write_text("""{"fail_to_pass": "['fix']", "pass_to_pass": ["old"]}""")
-            script = root / "test.sh"
+            script = root / "pro.sh"
             script.write_text("""echo 0 > ../reward.txt
 echo '{"tests":[{"name":"old","status":"PASSED"}]}' > ../output.json
 if ! test -f feature; then echo 'RESULT: FAILED'; exit 1; fi
@@ -24,14 +25,21 @@ echo 1 > ../reward.txt
 echo 'RESULT: PASSED'
 """)
             with patch.multiple(grade, REPO=root / "repo", TESTS=root, LOGS=root):
-                self.assertEqual(grade.grade(b"invalid")["failed_at"], "patch")
+                bad = grade.grade(b"invalid")
+                self.assertEqual((bad["failed_at"], bad["patch_sha256"]), ("patch", sha(b"invalid")))
+                huge = b"x" * (grade.LIMIT + 10)
+                (root / "huge.patch").write_bytes(huge)
+                head, digest = grade.read_patch(root / "huge.patch")
+                oversize = grade.grade(head, digest=digest)
+                self.assertEqual((oversize["failed_at"], oversize["patch_sha256"]), ("patch", sha(huge)))
                 empty = grade.grade(b"")
-                self.assertEqual(empty["failed_at"], "behavior")
+                self.assertEqual((empty["failed_at"], empty["patch_sha256"]), ("behavior", sha(b"")))
                 self.assertEqual(empty["stages"]["behavior"]["checks"],
                                  [dict(name="fix", passed=False), dict(name="old", passed=True)])
-                fixed = grade.grade(b"--- /dev/null\n+++ b/feature\n@@ -0,0 +1 @@\n+ok\n")
+                good_patch = b"--- /dev/null\n+++ b/feature\n@@ -0,0 +1 @@\n+ok\n"
+                fixed = grade.grade(good_patch)
                 self.assertTrue(fixed["passed"])
-                self.assertEqual(fixed["files"], ["feature"])
+                self.assertEqual((fixed["files"], fixed["patch_sha256"]), (["feature"], sha(good_patch)))
                 script.write_text("echo 0 > ../reward.txt; echo 'RESULT: FAILED'; exit 1\n")
                 with self.assertRaisesRegex(RuntimeError, "disagree"):
                     grade.grade(b"")

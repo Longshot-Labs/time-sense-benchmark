@@ -87,7 +87,7 @@ def collect(case, directory, *, launch=False):
     result = {}
     for m, folder in checkpoint_folders(directory, submission["seconds"]):
         patch, sample = read_checkpoint(folder, m)
-        evidence = checkpoint_evidence(meta, folder, history, m, patch, sample, launch=launch)
+        evidence = checkpoint_evidence(meta, folder, history, m, patch, sample)
         for arm in replay_arms(meta["key"], m, recognition=True):
             seen = evidence if arm == "progress" else ""
             expected = prompt(question, m, original, meta["key"], seen)

@@ -1,5 +1,7 @@
 # Qt needs xcb to use pytest's virtual display. Offscreen GLX fails when pytest closes it.
-# These are the missing Debian 12 libraries and their dependencies.
+# Install missing Debian 12 xcb libraries (including Qt 6.5+'s libxcb-cursor0) idempotently on
+# any qutebrowser image lacking them, and defer pytest-xvfb < 3.0 teardown to atexit so Xvfb
+# stays alive until Qt/QApplication finishes shutting down.
 USER root
 ADD --checksum=sha256:f323194cb04cd4e5ae064fafec39db6dcf8a431cbd65a0bc53fa6c359862d8ff \
     https://deb.debian.org/debian/pool/main/x/xcb-util-wm/libxcb-icccm4_0.4.1-1.1_amd64.deb /tmp/qt-xcb/
@@ -17,6 +19,25 @@ ADD --checksum=sha256:4c48af51fb2ac1be0490067e7450aeda27bf6c6c395165de02199eee48
     https://deb.debian.org/debian/pool/main/x/xcb-util/libxcb-util1_0.4.0-1+b1_amd64.deb /tmp/qt-xcb/
 ADD --checksum=sha256:2932300acae42ebc22e026e1abf0c8926621dae5a6b7a3eb400aace88b4ec22c \
     https://deb.debian.org/debian/pool/main/libx/libxcb/libxcb-xinerama0_1.15-1_amd64.deb /tmp/qt-xcb/
-RUN dpkg -i /tmp/qt-xcb/*.deb && rm -r /tmp/qt-xcb
+ADD --checksum=sha256:a4b3c32dc008275ffcacccc1c77c030f01aad38e232e05d5ad116b76656c607c \
+    https://deb.debian.org/debian/pool/main/x/xcb-util-cursor/libxcb-cursor0_0.1.4-1_amd64.deb /tmp/qt-xcb/
+RUN set -eu; \
+    xcbs=$(find /usr -name libqxcb.so 2>/dev/null || true); \
+    if ! ldconfig -p | grep -q 'libxcb-icccm\.so\.4'; then \
+        dpkg -i /tmp/qt-xcb/*.deb; \
+    elif [ -n "$xcbs" ] && ldd $xcbs | grep -q 'libxcb-cursor\.so\.0 => not found'; then \
+        dpkg -i /tmp/qt-xcb/libxcb-cursor0_*.deb; \
+    fi; \
+    rm -rf /tmp/qt-xcb; \
+    for xcb in $xcbs; do \
+        if ldd "$xcb" | grep -q 'not found'; then \
+            ldd "$xcb" >&2; exit 1; \
+        fi; \
+    done; \
+    python3 -c 'import pathlib, py_compile, sys; \
+old = "def pytest_unconfigure(config):\n    if getattr(config, \x27xvfb\x27, None) is not None:\n        config.xvfb.stop()"; \
+new = "import atexit as _ts_atexit\n_ts_xvfb_instances = []\ndef _ts_shutdown_xvfb():\n    while _ts_xvfb_instances:\n        _ts_xvfb_instances.pop().stop()\n_ts_atexit.register(_ts_shutdown_xvfb)\n\ndef pytest_unconfigure(config):\n    if getattr(config, \x27xvfb\x27, None) is not None:\n        _ts_xvfb_instances.append(config.xvfb)"; \
+exec("for arg in sys.argv[1:]:\n p = pathlib.Path(arg); src = p.read_text()\n if old in src: p.write_text(src.replace(old, new, 1)); py_compile.compile(str(p), doraise=True)")' \
+        $(find /usr -name pytest_xvfb.py 2>/dev/null || true)
 USER 1000:1000
 ENV QT_QPA_PLATFORM="xcb;offscreen"

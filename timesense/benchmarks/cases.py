@@ -3,6 +3,7 @@
 import hashlib
 import json
 import re
+import shlex
 import subprocess
 from dataclasses import dataclass
 from functools import cached_property
@@ -61,19 +62,54 @@ class Case:
             modules = go_modules(self.reference())
             if not modules:
                 raise ValueError("No added Go dependencies in this task")
-            command = ["env", "GOPROXY=https://proxy.golang.org", "GOSUMDB=sum.golang.org",
-                       "GOTOOLCHAIN=local", "go", "mod", "download", *modules]
-            recipe += f"USER root\nWORKDIR /tmp\nRUN {json.dumps(command)}\n".encode()
+            quoted = " ".join(shlex.quote(m) for m in modules)
+            # Download pinned module additions into GOMODCACHE (using a scratch go.mod so Go 1.16
+            # works alongside Go 1.18-1.24) and ensure UID 1000 can read and lock the cache.
+            prefetch_script = (
+                "set -eu; umask 022; "
+                "modcache=$(go env GOMODCACHE); "
+                'if [ -z "$modcache" ] || [ "${modcache#/root/}" != "$modcache" ]; then '
+                "modcache=/home/timesense/go/pkg/mod; fi; "
+                'mkdir -p "$modcache/cache/download" /tmp/ts-go-prefetch; '
+                "cd /tmp/ts-go-prefetch; "
+                "printf 'module timesense.invalid/prefetch\\n\\ngo 1.16\\n' > go.mod; "
+                'GOPROXY=https://proxy.golang.org GOSUMDB=sum.golang.org GOTOOLCHAIN=local '
+                f'GOMODCACHE="$modcache" go mod download {quoted}; '
+                "cd /; rm -rf /tmp/ts-go-prefetch; "
+                'find "$modcache/cache/download" \\( -type d -o -name "*.lock" \\) -exec chown 1000:1000 {} +'
+            )
+            recipe += f"USER root\nRUN {prefetch_script}\n".encode()
         recipe += (catalog.SUITE / "Pro.Dockerfile").read_bytes()
+        if prefetch_go:
+            mods_sha = sha("\n".join(modules))
+            # Verify UID 1000 can read and lock GOMODCACHE, and seal prefetch provenance on the image.
+            recipe += (
+                b'\nRUN set -eu; modcache=$(go env GOMODCACHE); '
+                b'test -d "$modcache" && test -r "$modcache" && test -w "$modcache/cache/download"\n'
+                + f'LABEL timesense.prefetch_go_modules_sha256="{mods_sha}"\n'.encode()
+            )
         if self.spec.get("repo") == "NodeBB/NodeBB":
-            # A few images ship a Redis append-only log outside the pinned Git tree.
-            recipe += (b"\nRUN git -C /work/repo clean -f -- appendonlydir/appendonly.aof.1.base.rdb "
-                       b"appendonlydir/appendonly.aof.1.incr.aof appendonlydir/appendonly.aof.manifest\n")
+            # Drop pre-baked Redis 6/7 persistence files and exclude runtime ones from capture.
+            recipe += (
+                b"\nRUN git -C /work/repo clean -fd -- appendonly.aof dump.rdb "
+                b"'appendonlydir/appendonly.aof.*' 'appendonlydir/temp-*.aof' && "
+                b"mkdir -p /work/repo/.git/info && "
+                b"printf '/appendonly.aof\\n/dump.rdb\\n/appendonlydir/appendonly.aof.*\\n"
+                b"/appendonlydir/temp-*.aof\\n' >> /work/repo/.git/info/exclude\n"
+            )
+        if self.spec.get("repo") == "internetarchive/openlibrary":
+            # Some upstream images leave an untracked auth.yaml; exclude it from capture without removing it.
+            recipe += (
+                b"\nRUN mkdir -p /work/repo/.git/info && "
+                b"printf '/auth.yaml\\n' >> /work/repo/.git/info/exclude\n"
+            )
         if self.name == "flipt-72d06db1":
             # The upstream test concatenates os.TempDir() and a filename without a separator.
             recipe += b"\nENV TMPDIR=/tmp/\n"
-        if self.name == "qutebrowser-233cb1cc":
-            recipe += b"\n" + (catalog.SUITE / "qutebrowser-233cb1cc.Dockerfile").read_bytes()
+        if self.spec.get("repo") == "qutebrowser/qutebrowser":
+            recipe += b"\n" + (catalog.SUITE / "qutebrowser-xcb.Dockerfile").read_bytes()
+        if self.spec.get("repo") == "tutao/tutanota":
+            recipe += b"\n" + (catalog.SUITE / "tutanota-native.Dockerfile").read_bytes()
         # Timestamped build attestations would change the trial key on a cache hit.
         subprocess.run(["docker", "build", "--platform=linux/amd64", "--provenance=false",
                         "--network=default" if prefetch_go else "--network=none",
@@ -83,8 +119,10 @@ class Case:
         return self.files["solution/gold_patch.diff"]
 
     def verifier_files(self):
-        tests = {k.removeprefix("tests/"): v for k, v in self.files.items() if k.startswith("tests/")}
-        return {**tests, "grade.py": Path(__file__).with_name("grade.py").read_bytes()}
+        tests = {("pro.sh" if k == "tests/test.sh" else k.removeprefix("tests/")): v
+                 for k, v in self.files.items() if k.startswith("tests/")}
+        return {**tests, "grade.py": Path(__file__).with_name("grade.py").read_bytes(),
+                "test.sh": b"#!/bin/bash\nexec python3 -I /tests/grade.py\n"}
 
     @property
     def grader_digest(self):

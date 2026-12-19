@@ -1,0 +1,11 @@
+services:
+  main:
+    platform: linux/amd64
+    pull_policy: never
+    network_mode: none
+    init: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges]
+    pids_limit: 512
+    user: "1000:1000"
+    working_dir: /work/repo

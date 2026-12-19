@@ -37,13 +37,12 @@ class TimingTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Overlapping"):
             check_schedule([a, example("astra", "10", "11")])
 
-    def test_only_archived_harbor_schedules_default_to_two_workers(self):
+    def test_harbor_trials_enforce_one_worker_by_default(self):
         rows = [dict(example(agent, "02", "04"), trial={"engine": "harbor"})
-                for agent in ("astra", "opus", "neon")]
-        check_schedule(iter(rows[:2]))
-        for invalid in (rows, [rows[0], example("sol", "02", "04")]):
-            with self.assertRaisesRegex(ValueError, "simultaneous"):
-                check_schedule(invalid)
+                for agent in ("astra", "opus")]
+        with self.assertRaisesRegex(ValueError, "simultaneous"):
+            check_schedule(rows)
+        check_schedule(rows, workers=2)
 
     def test_forecasts_are_reported_outside_the_submission_clock(self):
         rows = [example(a, "02", "03") for a in SYSTEMS]

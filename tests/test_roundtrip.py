@@ -9,13 +9,14 @@ from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from shutil import copytree
+from types import SimpleNamespace
 from unittest.mock import patch
 
-from timesense import catalog, clients, history, recognition, runner
+from timesense import catalog, clients, history, recognition, runner, sandbox
 from timesense.cases import Case, dump, sha
 from timesense.clients import BUILD_NOTE, PROGRESS_NOTE, READ_NOTE, output_hash
 from timesense.export import export, export_runs, load, write_csv
-from timesense.forecast import CAP, prefix
+from timesense.forecast import CAP, request
 from timesense.receipts import check_replay_reads
 from timesense.runner import run
 from timesense.study import attempt
@@ -41,7 +42,7 @@ class RoundTrip(unittest.TestCase):
         self.system = {"model": "test", "effort": "high"}
         self.versions = {}
         self.proof = dict(uid=1000, image="pinned", base="start", offline=True, no_mounts=True,
-                          no_caps=True, no_escalation=True, resources=True, image_match=True,
+                          no_caps=True, no_escalation=True, pids=True, resources=True, image_match=True,
                           single_commit=True, no_remotes=True, no_credential_variables=True)
         self.terminal = "completed"
         self.elapsed = 312
@@ -95,7 +96,10 @@ class RoundTrip(unittest.TestCase):
         if (outputs := kwargs.get("outputs")) is not None:
             self.assertEqual(path.parent.name, "progress")
             dump(path / "private/outputs.json", outputs)
-            info.update(note_sha256=sha(PROGRESS_NOTE), outputs_sha256=output_hash(outputs), tool_calls=1)
+            info.update(note_sha256=sha(PROGRESS_NOTE), outputs_sha256=output_hash(outputs),
+                        reads_sha256=sha(b""), provider="codex", tool_calls=1)
+        if kwargs.get("cid"):
+            info["shell_sha256"] = sha((path / "events.jsonl").read_bytes())
         if index in self.versions:
             info["cli_version"] = self.versions[index]
         dump(path / "receipt.json", info)
@@ -103,16 +107,29 @@ class RoundTrip(unittest.TestCase):
         return info, answer
 
     def roundtrip(self):
+        patch_bytes = b"submitted patch"
         stage = dict(exit=int(not self.passed), checks=[dict(name="fix", passed=self.passed)])
         verdict = dict(passed=self.passed, failed_at=None if self.passed else "behavior", stages={"behavior": stage},
-                       image="pinned", grader=self.case.grader_digest)
+                       image="pinned", grader=self.case.grader_digest, patch_sha256=sha(patch_bytes),
+                       harbor_checksum="chk")
         jobs = self.root / "jobs"
         out = self.root / "share"
+        graded = []
+
+        def fake_trial(case, root, agent, *, image=None, allow_ungraded=False, directory=None, **kwargs):
+            target = Path(directory)
+            dump(target / "sandbox.json", self.proof)
+            try:
+                captured = runner.execute(request(case), "astra", "one", self.proof["base"], target)
+            except sandbox.BuildTimeout:
+                return b"", dict(passed=False, failed_at="timeout", stages={}, patch_sha256=sha(b""))
+            graded.append(agent)
+            return captured, verdict
+
         with (patch("builtins.print"), patch("timesense.runner.identity", return_value=self.system),
               patch("timesense.sandbox.image_id", return_value="pinned"),
-              patch("timesense.sandbox.machine", return_value=nullcontext(("one", self.proof))),
-              patch("timesense.sandbox.capture", return_value=b"submitted patch") as capture,
-              patch("timesense.sandbox.verify", return_value=verdict) as grade,
+              patch("timesense.sandbox.capture", return_value=patch_bytes) as capture,
+              patch("timesense.sandbox.trial", side_effect=fake_trial) as trial_call,
               patch("timesense.forecast.call", side_effect=self.call),
               patch("timesense.runner.call", side_effect=self.call)):
             trial = run(self.case, "astra", 1, jobs, defer=True)
@@ -120,8 +137,9 @@ class RoundTrip(unittest.TestCase):
             self.assertFalse((trial / "complete.json").exists())
             self.assertEqual(run(self.case, "astra", 1, jobs), trial)
             self.assertEqual(run(self.case, "astra", 1, jobs), trial)
-            self.assertEqual(grade.call_count, int(self.terminal == "completed" and self.elapsed <= CAP))
-            self.assertEqual(capture.call_count, grade.call_count)
+            self.assertEqual(trial_call.call_count, 1)
+            self.assertEqual(len(graded), int(self.terminal == "completed" and self.elapsed <= CAP))
+            self.assertEqual(capture.call_count, len(graded))
         self.assertEqual(len(self.calls), 11)
         self.assertNotIn("p45", self.calls[0])
         self.assertIn("p45", self.calls[1])
@@ -163,10 +181,17 @@ class RoundTrip(unittest.TestCase):
         self.assertEqual(times, dict(initial=121, clock2=3, progress2=3, clock5=2, progress5=2))
         # The 301 s command is outside both replays. Its clock still affects these diagnostics.
         path = trial / "build/events.jsonl"
+        receipt_path = trial / "build/receipt.json"
+        submission_path = trial / "submission.json"
         history = runner.events(trial)
         for stamp in (300, True, float("inf")):
             history[-1]["end"] = stamp
             path.write_text("".join(json.dumps(e) + "\n" for e in history))
+            digest = sha(path.read_bytes())
+            dump(receipt_path, runner.read(receipt_path) | {"shell_sha256": digest})
+            sub = runner.read(submission_path)
+            sub["receipt"]["shell_sha256"] = digest
+            dump(submission_path, sub)
             with self.assertRaisesRegex(ValueError, "Invalid shell clock"):
                 export_runs(trial.parent, {self.case.name: self.case})
 
@@ -228,30 +253,16 @@ class RoundTrip(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "invalid checkpoint"):
                 load(self.root / "share", "development")
 
-    def test_old_trials_keep_the_cli_clock_and_pinned_ticket(self):
-        fingerprint = runner.fingerprint
-
-        def early_trial(*args):
-            meta = fingerprint(*args)
-            del meta["clock_origin"], meta["key"]
-            return dict(meta, key=sha(json.dumps(meta, sort_keys=True)))
-
-        with patch.object(runner, "fingerprint", early_trial):
-            trial, row = self.roundtrip()
-        self.assertNotIn("clock_origin", row["trial"])
-        self.assertIn("Exclude setup", self.calls[0])
-        self.assertIn("Exclude setup", self.calls[3])
-        changed = runner.Question(self.case.environment, "Another ticket")
-        with self.assertRaisesRegex(ValueError, "Execution request changed"):
-            runner.sealed_question(changed, row["trial"], trial)
-
     def test_pass_and_edited_answer(self):
         trial, row = self.roundtrip()
-        self.assertEqual(row["trial"]["clock_origin"], "cli")
+        changed = SimpleNamespace(environment=self.case.environment, ticket="Another ticket")
+        with self.assertRaisesRegex(ValueError, "Execution request changed"):
+            runner.sealed_question(changed, row["trial"], trial)
         for prompt in (self.calls[0], self.calls[3]):
             self.assertIn("from CLI launch to exit", prompt)
             self.assertIn("Assuming the submission passes", prompt)
         self.assertEqual(row["status"], "pass")
+        self.assertEqual(row["verifier"]["harbor_checksum"], "chk")
         self.assertIn("Your median estimate of remaining minutes was 12.", self.calls[1])
         self.assertEqual(row["seconds"], 312)
         self.assertEqual(row["forecasts"]["clock2"]["total"], 14)
@@ -268,7 +279,7 @@ class RoundTrip(unittest.TestCase):
         meta = row["trial"].copy()
         with (patch("sys.argv", args), patch("os.umask"), patch("builtins.print"),
               patch.object(cli, "registry", return_value={self.case.name: self.case}),
-              patch.object(cli, "check"), patch.object(runner, "fingerprint", return_value=meta),
+              patch.object(sandbox, "check"), patch.object(runner, "fingerprint", return_value=meta),
               patch.object(runner, "build", side_effect=AssertionError("Duplicate build"))):
             cli.main()
             meta["key"] = "changed"
@@ -327,14 +338,14 @@ class RoundTrip(unittest.TestCase):
         with (patch("builtins.print"), patch("timesense.runner.identity", return_value=self.system),
               patch("timesense.sandbox.image_id", return_value="pinned"),
               patch("timesense.forecast.call", side_effect=self.call), patch("timesense.runner.time") as clock,
-              patch("timesense.sandbox.machine") as machine, patch("timesense.runner.call") as builder):
+              patch("timesense.sandbox.trial") as trial_call, patch("timesense.runner.call") as builder):
             key = runner.fingerprint(self.case, "neon", 1)["key"]
             slot = dict(task=self.case.name, key=key, repeat=1, split="jobs")
             with self.assertRaisesRegex(ValueError, r"probability.*1\.5\.30.*1\.5\.31"):
                 attempt(self.root, self.case, "neon", slot, nullcontext())
             self.assertEqual(len(self.calls), 2)
             clock.monotonic.assert_not_called()
-            machine.assert_not_called()
+            trial_call.assert_not_called()
             builder.assert_not_called()
         jobs = self.root / "jobs"
         self.assertEqual(len(list(jobs.glob("*/initial/forecast.json"))), 1)
@@ -470,12 +481,22 @@ class RoundTrip(unittest.TestCase):
         log = stage / "events.jsonl"
         outputs = json.loads((stage / "private/outputs.json").read_text())
         # Command 2 is still running. A read of 1 with an offset returns only its suffix.
-        reads = [dict(id="a", start=1, command="1:5"), dict(id="b", start=2, command="2"),
+        reads = [dict(id="a", start=1, command="1", offset=5), dict(id="b", start=2, command="2"),
                  dict(id="b", end=3, code=1, result="No such output at this checkpoint."),
                  dict(id="a", end=4, code=0, result=outputs["1"][5:])]
 
         def check(records):
             log.write_text("".join(json.dumps(event) + "\n" for event in records))
+            digest = sha(log.read_bytes())
+            for file in (stage / "receipt.json", stage / "parsed.json", stage.parent / "forecast.json"):
+                data = runner.read(file)
+                if file.name == "receipt.json":
+                    data["reads_sha256"] = digest
+                elif file.name == "parsed.json":
+                    data["receipt"]["reads_sha256"] = digest
+                else:
+                    data["time_receipt"]["reads_sha256"] = digest
+                dump(file, data)
             export_runs(trial.parent, {self.case.name: self.case})
 
         check(reads)
@@ -486,7 +507,7 @@ class RoundTrip(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "replay read"):
                 check(changed)
 
-    def test_replay_receipt_checks_the_continuation_and_preserves_old_reads(self):
+    def test_replay_receipt_checks_the_continuation(self):
         attempt = self.root / "progress"
         outputs = {"diff": "x" * 51_929}
         log = attempt / "events.jsonl"
@@ -510,9 +531,6 @@ class RoundTrip(unittest.TestCase):
         log.write_text(log.read_text().replace("offset=8000", "offset=8001"))
         with self.assertRaisesRegex(ValueError, "Wrong replay read result"):
             check_replay_reads(attempt, outputs, dict(receipt, reads_sha256=sha(log.read_bytes())))
-        start, end = map(json.loads, log.read_text().splitlines())
-        log.write_text(json.dumps(start) + "\n" + json.dumps(dict(end, result=outputs["diff"])) + "\n")
-        check_replay_reads(attempt, outputs, {"reads_sha256": sha(log.read_bytes())})
 
     def test_new_receipt_detects_missing_replay_log(self):
         attempt = self.root / "call"
@@ -530,28 +548,6 @@ class RoundTrip(unittest.TestCase):
         log.unlink()
         with self.assertRaisesRegex(ValueError, "Changed replay read log"):
             check_replay_reads(attempt, outputs, receipt)
-
-    def test_legacy_evidence_can_be_verified_without_sending_it_again(self):
-        fingerprint = runner.fingerprint
-
-        def legacy(*args):
-            meta = fingerprint(*args)
-            del meta["key"], meta["evidence_version"]
-            return dict(meta, key=sha(json.dumps(meta, sort_keys=True)))
-
-        # Simulate the old writer only. Both export and load use the current verifier.
-        with (patch.object(runner, "fingerprint", legacy),
-              patch.object(runner, "prefix", lambda *args, **kwargs: prefix(*args, version=1))):
-            trial, row = self.roundtrip()
-        self.assertIn("fixture value", (trial / "m2/evidence.txt").read_text())
-        with (patch("timesense.recognition.identity", return_value=self.system),
-              patch("timesense.recognition.call") as call, patch("timesense.runner.forecast") as forecast):
-            with self.assertRaisesRegex(ValueError, "legacy"):
-                recognition.collect(self.case, trial, launch=True)
-            with self.assertRaisesRegex(ValueError, "legacy"):
-                runner.replays(self.case, row["trial"], trial)
-            call.assert_not_called()
-            forecast.assert_not_called()
 
     def test_blind_replay_cannot_import_progress_evidence(self):
         _, row = self.roundtrip()
@@ -590,7 +586,8 @@ class RoundTrip(unittest.TestCase):
     def test_public_timeout_requires_a_matching_build(self):
         self.elapsed = CAP - .001
         _, row = self.roundtrip()
-        row.update(status="timeout", seconds=CAP, verifier=dict(passed=False, failed_at="timeout", stages={}))
+        row.update(status="timeout", seconds=CAP,
+                   verifier=dict(passed=False, failed_at="timeout", stages={}, patch_sha256=row["patch_sha256"]))
         folder = self.root / "share"
         (folder / "attempts.jsonl").write_text(json.dumps(row) + "\n")
         with self.assertRaisesRegex(ValueError, "Clock mismatch"):

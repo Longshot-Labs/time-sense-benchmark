@@ -1,6 +1,6 @@
 # Time Sense on SWE-bench Pro V2
 
-[Browse all 642 tickets](cases.csv) from [Scale AI’s public V2 release](https://github.com/scaleapi/SWE-bench_Pro-os/tree/66f92766bba642462d4bbe5479e83f91f9211862/v2). The catalog covers 11 repositories. Each row gives a short Time Sense ID, the original instance ID, a checksum of the task files and a link to the exact instruction. Rows marked `hard=1` form the HARD-51 subset.
+[Browse the runnable tickets](cases.csv) from [Scale AI’s 642-task public V2 release](https://github.com/scaleapi/SWE-bench_Pro-os/tree/66f92766bba642462d4bbe5479e83f91f9211862/v2). The catalog covers 11 repositories and keeps all 51 HARD-51 cases, omitting upstream non-HARD-51 tasks incompatible with offline UID-1000 execution (see `EXCLUDED` in [catalog.py](../../timesense/benchmarks/catalog.py)). Each row gives a short Time Sense ID, the original instance ID, a checksum of the task files and a link to the exact instruction. Rows marked `hard=1` form the HARD-51 subset.
 
 These cases are public, so prior model exposure is possible. The upstream 642/642 control result measures reference patches. A model can still fail.
 
@@ -55,4 +55,4 @@ Time and probability forecasts may include commentary around a single JSON objec
 
 This uses [Time Sense’s Docker runner](../../timesense/sandbox.py) with 2 CPUs, 4608 MiB, a 2 MiB patch limit and a 45-minute cutoff. A timeout counts as a failed delivery. Scale’s [locked protocol](https://github.com/scaleapi/SWE-bench_Pro-os/blob/66f92766bba642462d4bbe5479e83f91f9211862/v2/README.md#the-locked-protocol) allows 50 minutes and grades partial work. Compare these timings separately from leaderboard scores.
 
-Both execution and verification are offline here. Some upstream verifiers fetch dependencies or need more than the runner’s 1,100-second verification limit. A failed control blocks that case before model use. Record any blocked IDs when reporting coverage.
+Both execution and verification are offline here. Known offline-incompatible upstream tasks are omitted in [catalog.py](../../timesense/benchmarks/catalog.py) (while `timesense fetch` still verifies all 642 upstream `SHA256SUMS` checksums). Other upstream verifiers may still fetch dependencies or need more than the runner’s 1,100-second verification limit; a failed control blocks that case before model use. Record any additional blocked IDs when reporting coverage.

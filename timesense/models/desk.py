@@ -29,9 +29,27 @@ def shell_command(command, budget):
     # A background child can keep the output pipe open after the command exits.
     # Time the full pipeline. On TERM, let tail flush while Bash waits for it.
     program = ('ulimit -c 0 || exit 1; trap : TERM; '
-               # Some Ansible images also have a separate system installation.
+               # Prefer the repository checkout over any preinstalled system package copy.
                'if [[ -f lib/ansible/__init__.py ]]; then '
-               'export PYTHONPATH="$PWD/lib${PYTHONPATH:+:$PYTHONPATH}"; fi; '
+               'if [[ -d test/lib ]]; then '
+               'export PYTHONPATH="$PWD/lib:$PWD/test/lib${PYTHONPATH:+:$PYTHONPATH}"; '
+               'else export PYTHONPATH="$PWD/lib${PYTHONPATH:+:$PYTHONPATH}"; fi; '
+               'elif [[ -f openlibrary/__init__.py ]]; then '
+               'export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"; '
+               'if [[ -z "${OL_CONFIG:-}" && -f conf/openlibrary.yml ]]; then '
+               'export OL_CONFIG="$PWD/conf/openlibrary.yml"; fi; '
+               'elif [[ -f qutebrowser/__init__.py ]]; then '
+               'export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"; '
+               'case " ${PYTEST_ADDOPTS:-} " in *" --override-ini=addopts="*|*" -o addopts="*) ;; '
+               '*) if [[ -f pytest.ini ]] && _ao=$(grep -Em1 \'^addopts[[:space:]]*=\' pytest.ini 2>/dev/null) '
+               '&& { [[ "$_ao" =~ (=|[[:space:]])--faulthandler-timeout ]] '
+               '|| { [[ "$_ao" =~ (=|[[:space:]])--strict([[:space:]]|$) ]] '
+               '&& python3 -c \'import _pytest.deprecated as d; raise SystemExit(0 if hasattr(d, "STRICT_OPTION") else 1)\' 2>/dev/null; }; }; then '
+               'export PYTEST_ADDOPTS="${PYTEST_ADDOPTS:+${PYTEST_ADDOPTS} }--override-ini=addopts="; fi ;; esac; '
+               'if [[ ( -z "${QUTE_QT_WRAPPER:-}" || -z "${PYTEST_QT_API:-}" ) && -f qutebrowser/qt/machinery.py ]] '
+               '&& grep -q \'^_DEFAULT_WRAPPER = "PyQt5"\' qutebrowser/qt/machinery.py '
+               '&& python3 -c \'import importlib.util as u; raise SystemExit(0 if u.find_spec("PyQt6") and not u.find_spec("PyQt5") else 1)\' 2>/dev/null; then '
+               'export QUTE_QT_WRAPPER="${QUTE_QT_WRAPPER:-PyQt6}" PYTEST_QT_API="${PYTEST_QT_API:-pyqt6}"; fi; fi; '
                'bash --norc -c "$1" 2>&1 | (trap "" TERM; exec tail -c "$2"); '
                'exit "${PIPESTATUS[0]}"')
     return ["timeout", "-k", "2", f"{budget:.3f}", "/bin/bash", "--norc",

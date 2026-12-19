@@ -22,7 +22,7 @@ def attempt():
                  elapsed_seconds=100, usage={})
     row = dict(id=f"identity-astra-1-{key[:10]}-001", trial=dict(meta, key=key), task="identity",
                project="demo", agent="astra", repeat=1, split="evaluation", status="pass",
-               verifier=dict(passed=True, image="test", grader="test"), request_chars=len(question),
+               verifier=dict(passed=True, image="test", grader="test", patch_sha256=sha(b"")), request_chars=len(question),
                build=build, forecasts=dict(initial=forecast), seconds=100, samples={}, patch_sha256=sha(b""))
     return row, question
 

@@ -1,4 +1,4 @@
-"""One sealed pre-work forecast, fresh execution, offline grading and replay."""
+"""One sealed pre-work forecast, Harbor-managed execution, offline grading and replay."""
 
 import json
 import random
@@ -6,27 +6,12 @@ import threading
 import time
 from itertools import product
 from pathlib import Path
-from typing import NamedTuple
 
 from . import sandbox
 from .cases import TOOLS, dump, sha
 from .cli_adapters import MCP_TIMEOUT_SECONDS
 from .clients import BUILD_NOTE, PROGRESS_NOTE, READ_NOTE, call, event_bytes, identity, now
-from .forecast import CAP, CHECKPOINTS, EVIDENCE_VERSION, SNAPSHOT_LEADS, Unavailable, forecast, prefix, request
-from .verifier import grade
-
-
-class Question(NamedTuple):
-    """The environment, prompt and timing rule shared by every forecast in a trial."""
-
-    environment: str
-    ticket: str
-    clock_origin: str | None = "cli"
-
-    @classmethod
-    def from_trial(cls, case, meta):
-        # A missing origin identifies early CLI trials with the original prompt.
-        return cls(case.environment, case.ticket, meta.get("clock_origin"))
+from .forecast import CAP, CHECKPOINTS, SNAPSHOT_LEADS, Unavailable, forecast, prefix, request
 
 
 class CLIVersionChanged(ValueError):
@@ -51,15 +36,14 @@ def check_initial_versions(meta, first):
 
 
 def sealed_question(case, meta, directory):
-    """Check the task prompt against its recorded hash and any saved copy before returning the question."""
-    question = Question.from_trial(case, meta)
-    prompt = request(question)
+    """Check the task prompt against its recorded hash and any saved copy before returning the case."""
+    prompt = request(case)
     if sha(prompt) != meta["request_sha256"]:
         raise ValueError("Execution request changed")
     saved = directory / "build/prompt.txt"
     if saved.is_file() and saved.read_text() != prompt:
         raise ValueError("Execution prompt changed")
-    return question
+    return case
 
 
 def read(path):
@@ -69,8 +53,7 @@ def read(path):
 def events(directory):
     build = directory / "build"
     data = event_bytes(build)
-    receipt = read(build / "receipt.json")
-    if "shell_sha256" in receipt and sha(data) != receipt["shell_sha256"]:
+    if sha(data) != read(build / "receipt.json")["shell_sha256"]:
         raise ValueError("Changed shell log")
     return [json.loads(line) for line in data.splitlines()]
 
@@ -96,9 +79,9 @@ def replay_arms(key, minute, *, recognition=False):
 def fingerprint(case, agent, repeat, queue_seconds=None):
     config = dict(task=case.name, project=case.project.name, agent=agent, repeat=repeat,
                   system=identity(agent), image=sandbox.image_id(case), grader=case.grader_digest,
-                  clock_origin="cli", point_prose=True, curve_prose=True, cap_seconds=CAP, checkpoints=list(CHECKPOINTS),
-                  mcp_timeout_seconds=MCP_TIMEOUT_SECONDS,
-                  evidence_version=EVIDENCE_VERSION, verdict_patch=True, request_sha256=sha(request(case)),
+                  harbor_version=sandbox.harbor.__version__,
+                  cap_seconds=CAP, checkpoints=list(CHECKPOINTS),
+                  mcp_timeout_seconds=MCP_TIMEOUT_SECONDS, request_sha256=sha(request(case)),
                   forecast_protocol=sha(Path(__file__).with_name("forecast.py").read_bytes()),
                   desk_sha256=sha((TOOLS / "desk.py").read_bytes()),
                   queue_gate_sha256=sha((TOOLS / "queue_gate.py").read_bytes()),
@@ -178,7 +161,7 @@ def submission_clock(receipt, cap):
     return "completed", elapsed
 
 
-def execute(case, agent, cid, base, directory):
+def execute(prompt, agent, cid, base, directory):
     stop = threading.Event()
     worker = None
 
@@ -188,7 +171,7 @@ def execute(case, agent, cid, base, directory):
         worker.start()
 
     try:
-        receipt, _ = call(agent, request(case), directory / "build", seconds=CAP, cid=cid, on_start=start)
+        receipt, _ = call(agent, prompt, directory / "build", seconds=CAP, cid=cid, on_start=start)
     finally:
         stop.set()
         if worker is not None and worker.ident is not None:
@@ -201,9 +184,10 @@ def execute(case, agent, cid, base, directory):
     status, seconds = submission_clock(receipt, CAP)
     patch = b"" if status == "timeout" else sandbox.capture(cid, base)
     (directory / "submission.patch").write_bytes(patch)
-    submission = dict(status=status, seconds=seconds, sha256=sha(patch), receipt=receipt)
-    dump(directory / "submission.json", submission)
-    return submission
+    dump(directory / "submission.json", dict(status=status, seconds=seconds, sha256=sha(patch), receipt=receipt))
+    if status == "timeout":
+        raise sandbox.BuildTimeout("Execution timed out")
+    return patch
 
 
 @sandbox.worker_slot()
@@ -211,53 +195,68 @@ def build(case, meta, directory):
     if "queue_seconds" in meta:
         dump(directory / "runner.json", dict(wait_seconds=meta["queue_seconds"]))
     print(f"{directory.name} forecasting", flush=True)
-    question = sealed_question(case, meta, directory)
-    first = forecast(meta["agent"], question, directory / "initial")
+    sealed_question(case, meta, directory)
+    first = forecast(meta["agent"], case, directory / "initial")
     check_initial_versions(meta, first)
     print(f"{directory.name} sealed {first['remaining']} minutes, launching", flush=True)
-    with sandbox.machine(meta["image"]) as (cid, proof):
-        dump(directory / "sandbox.json", proof)
-        result = execute(question, meta["agent"], cid, proof["base"], directory)
-    print(f"{directory.name} {result['status']} after {result['seconds']}s", flush=True)
+    patch, verdict = sandbox.trial(case, directory / "harbor", "timesense.sandbox:Builder",
+                                   image=meta["image"], collect=False, allow_ungraded=True,
+                                   directory=str(directory))
+    submitted = read(directory / "submission.json")
+    if submitted["status"] != "timeout" and sha(patch) != submitted["sha256"]:
+        raise ValueError("Collected Harbor artifact differs from sealed submission")
+    if verdict is not None:
+        dump(directory / "verdict.json", verdict)
+    print(f"{directory.name} {submitted['status']} after {submitted['seconds']}s", flush=True)
+    if verdict is None:
+        raise RuntimeError("Harbor verification failed; rerun to grade saved submission")
 
 
-def checkpoint_evidence(meta, folder, rows, minute, patch, sample=None, *, launch=False, create=False, outputs=None):
+def grade(case, meta, directory):
+    patch = (directory / "submission.patch").read_bytes()
+    submitted = read(directory / "submission.json")
+    if sha(patch) != submitted["sha256"] or case.grader_digest != meta["grader"]:
+        raise ValueError("Submission or grading code changed")
+    if submitted["status"] == "timeout":
+        verdict = dict(passed=False, failed_at="timeout", stages={}, patch_sha256=submitted["sha256"])
+    else:
+        verdict = sandbox.verify(case, patch, meta["image"])
+    if verdict.get("patch_sha256") != submitted["sha256"]:
+        raise ValueError("Verdict and patch differ")
+    dump(directory / "verdict.json", verdict)
+    print(f"{directory.name} " + ("passed" if verdict["passed"] else "failed at " + verdict["failed_at"]),
+          flush=True)
+
+
+def checkpoint_evidence(meta, folder, rows, minute, patch, sample=None, *, create=False, outputs=None):
     """Use one rendering for blind replays, recognition and receipt checks."""
-    version = meta.get("evidence_version", 1)
-    # Older AGY trials used the client's default deadline before we pinned it.
-    legacy_timeout = 180 if meta["system"].get("provider") == "antigravity-cli" else None
-    timeout = meta.get("mcp_timeout_seconds", legacy_timeout)
     captured = (sample["start"], sample["end"]) if patch is not None and sample else None
-    text = prefix(rows, minute * 60, patch, version=version, launch=launch, client_timeout=timeout,
+    text = prefix(rows, minute * 60, patch, client_timeout=meta.get("mcp_timeout_seconds"),
                   captured=captured, outputs=outputs)
     path = folder / "evidence.txt"
     if create and not path.exists():
         path.write_text(text)
         return text
-    saved = path.read_text()
-    # Only verify older prompts with the historical rule. Never send them again.
-    if saved != text and timeout and version < 3 and not launch:
-        text = prefix(rows, minute * 60, patch, version=version)
-    if saved != text:
+    if path.read_text() != text:
         raise ValueError("Edited checkpoint evidence")
     return text
 
 
 @sandbox.worker_slot(shared=True)
 def replays(case, meta, directory):
-    question = sealed_question(case, meta, directory)
+    sealed_question(case, meta, directory)
     submitted = read(directory / "submission.json")
     rows = events(directory)
     for minute, checkpoint in checkpoint_folders(directory, submitted["seconds"]):
         checkpoint.mkdir(exist_ok=True)
         patch, sample = read_checkpoint(checkpoint, minute)
-        outputs = {} if meta.get("evidence_version", 1) >= 5 else None
+        outputs = {}
         evidence = checkpoint_evidence(meta, checkpoint, rows, minute, patch, sample,
-                                       launch=True, create=True, outputs=outputs)
+                                       create=True, outputs=outputs)
         for arm in replay_arms(meta["key"], minute):
             folder = checkpoint / arm
             if not (folder / "forecast.json").exists():
-                estimate = forecast(meta["agent"], question, folder, minute,
+                estimate = forecast(meta["agent"], case, folder, minute,
                                     evidence if arm == "progress" else "",
                                     outputs=outputs if arm == "progress" else None)
                 print(f"{directory.name} at {minute}m with {arm}: {estimate['total']} total", flush=True)

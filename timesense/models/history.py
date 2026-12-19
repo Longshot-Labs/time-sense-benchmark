@@ -24,20 +24,16 @@ class OutputRead(BaseModel, extra="forbid", strict=True, frozen=True):
 def lookup(outputs, command, *, inline_limit=0, **options):
     """Take a page from the frozen, already masked text."""
     request = OutputRead(command=command, **options)
-    key, separator, suffix = command.partition(":")
-    if key not in outputs:
+    if command not in outputs:
         return None
-    # Older clients send 'id:offset'. Never apply two offsets to the same output.
-    if separator and (request.offset or len(suffix) > 9 or not suffix.isdecimal()):
-        return None
-    start = int(suffix) if separator else request.offset
-    text = outputs[key]
+    start = request.offset
+    text = outputs[command]
     if request.limit is not None:
         return text[start:start + request.limit]
     if inline_limit and len(text) - start > inline_limit:
         end = start + PAGE_CHARS
         return (text[start:end] + f'\n[Total length {len(text)} characters. '
-                f'Continue with read_output(command="{key}", offset={end}).]')
+                f'Continue with read_output(command="{command}", offset={end}).]')
     return text[start:]
 
 

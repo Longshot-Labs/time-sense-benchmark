@@ -10,8 +10,8 @@ from . import sandbox
 from .cases import dump, sha
 from .cli_adapters import TOKEN_FIELDS
 from .clients import BUILD_NOTE, PROGRESS_NOTE, READ_NOTE, REPLAY_INLINE_LIMITS, event_bytes, output_hash
-from .forecast import (CAP, CHECKPOINTS, HORIZONS, clip, context, forecast_attempt, parse,
-                       probability_question, time_question)
+from .forecast import (CAP, CHECKPOINTS, HORIZONS, TIME, clip, context, forecast_attempt, parse,
+                       probability_question)
 from .grade import required
 from .queue_gate import notice
 from .runner import (checkpoint_evidence, checkpoint_folders, cli_version_matches, events, read,
@@ -30,8 +30,8 @@ def require(condition, detail):
 def check_sandbox(isolation, meta):
     require(isolation["image"] == meta["image"] and isolation["uid"] == 1000, "Wrong sandbox")
     require(all(isolation.get(k) is True for k in ("offline", "no_mounts", "no_caps", "no_escalation",
-                "resources", "image_match", "single_commit", "no_remotes", "no_credential_variables")),
-            "Unverified sandbox")
+                "pids", "resources", "image_match", "single_commit", "no_remotes",
+                "no_credential_variables")), "Unverified sandbox")
 
 
 def proof_path(folder, case):
@@ -120,12 +120,9 @@ def activity(history):
 
 
 def clean_verdict(verdict):
-    """Publish test names, outcomes and short assertion errors, excluding console dumps."""
-    stages = {}
-    for name, data in verdict["stages"].items():
-        stages[name] = {k: data[k] for k in (
-            "exit", "seconds", "collected", "skipped", "failed", "failures",
-            "collection_matches", "required_passed", "checks") if k in data}
+    """Publish test names and outcomes, excluding console dumps."""
+    stages = {name: {k: data[k] for k in ("exit", "seconds", "checks") if k in data}
+              for name, data in verdict["stages"].items()}
     result = {k: verdict[k] for k in (
         "passed", "failed_at", "image", "grader", "patch_sha256", "files", "harbor_checksum") if k in verdict}
     return dict(**result, stages=stages)
@@ -167,11 +164,6 @@ def call_info(raw, meta):
     return result
 
 
-def check_verdict_patch(meta, verdict, digest):
-    if meta.get("verdict_patch") or "patch_sha256" in verdict:
-        require(verdict.get("patch_sha256") == digest, "Verdict and patch differ")
-
-
 def check_clock(build, status, seconds, cap):
     require(build.get("status") in ("completed", "timeout"), "Infrastructure fault is not an attempt")
     require(type(seconds) in (int, float) and 0 < seconds <= cap, "Invalid execution time")
@@ -183,13 +175,10 @@ def check_replay_reads(attempt, outputs, receipt):
     from .history import lookup
 
     data = event_bytes(attempt)
-    # Older receipts only sealed the available outputs. Check any reads they recorded too.
-    if "reads_sha256" in receipt:
-        require(sha(data) == receipt["reads_sha256"], "Changed replay read log")
+    require(sha(data) == receipt.get("reads_sha256"), "Changed replay read log")
     limit = receipt.get("replay_inline_limit", 0)
-    if "replay_inline_limit" in receipt:
-        require(type(limit) is int and limit == REPLAY_INLINE_LIMITS.get(receipt.get("provider")),
-                "Wrong replay inline limit")
+    require(type(limit) is int and limit == REPLAY_INLINE_LIMITS.get(receipt.get("provider"), 0),
+            "Wrong replay inline limit")
     for start, end in paired_events(map(json.loads, data.splitlines()), "replay read"):
         require(end is not None, "Incomplete replay read")
         args = {k: v for k, v in start.items() if k not in ("id", "start")}
@@ -199,7 +188,7 @@ def check_replay_reads(attempt, outputs, receipt):
         require((end["code"], end["result"]) == expected, "Wrong replay read result")
 
 
-def confirm_answer(folder, name, expected, keys, value, recorded, *, allow_prose=False, outputs=None):
+def confirm_answer(folder, name, expected, keys, value, recorded, *, outputs=None):
     """Verify the same forecast the runner would reuse on resume."""
     receipt = recorded[f"{name}_receipt"]
     attempt, parsed = forecast_attempt(folder / name)
@@ -217,7 +206,7 @@ def confirm_answer(folder, name, expected, keys, value, recorded, *, allow_prose
     require((attempt / "prompt.txt").read_text() == expected, f"{name} question changed")
     actual = None
     if receipt["status"] == "completed":
-        actual = parse((attempt / "answer.txt").read_text(), keys, allow_prose=allow_prose)[0]
+        actual = parse((attempt / "answer.txt").read_text(), keys)[0]
     require(parsed.get("invalid") == recorded[f"{name}_issue"], f"{name} issue changed")
     # A JSON boolean compares equal to 0 or 1 in Python.
     require(actual == value == parsed["value"]
@@ -263,12 +252,11 @@ def estimate(case, meta, build, folder, minute=0, evidence="", *, outputs=None):
     check_forecast(clean, minute, build)
     require(recorded["evidence_sha256"] == (sha(evidence) if evidence else None), "Replay evidence changed")
     question = context(case, minute, evidence) + "\n\n"
-    confirm_answer(folder, "time", question + time_question(case), ("minutes",),
-                   {"minutes": left} if left is not None else None, recorded,
-                   outputs=outputs, allow_prose=meta.get("point_prose", False))
+    confirm_answer(folder, "time", question + TIME, ("minutes",),
+                   {"minutes": left} if left is not None else None, recorded, outputs=outputs)
     confirm_answer(folder, "probability", question + probability_question(minute, left),
                    tuple(f"p{h}" for h in HORIZONS if h > minute), recorded["probabilities"], recorded,
-                   outputs=outputs, allow_prose=meta.get("curve_prose", False))
+                   outputs=outputs)
     return clean
 
 
@@ -324,7 +312,7 @@ def trial_record(directory: Path, case, split, *, revised=False):
     check_clock(build, submitted["status"], seconds, CAP)
     timed_out = submitted["status"] == "timeout"
     original = read(directory / "verdict.json")
-    check_verdict_patch(meta, original, submitted["sha256"])
+    require(original.get("patch_sha256") == submitted["sha256"], "Verdict and patch differ")
     require(original.get("grader", meta["grader"]) == meta["grader"], "Unexpected original grader")
     check_verdict(case, original, timed_out)
     verdict = original
@@ -337,10 +325,9 @@ def trial_record(directory: Path, case, split, *, revised=False):
                 "Inconsistent environment or grading version")
     history = events(directory)
     samples = {}
-    corrected = []
     for m, folder in checkpoint_folders(directory, seconds):
         patch, sample = read_checkpoint(folder, m)
-        outputs = {} if meta.get("evidence_version", 1) >= 5 else None
+        outputs = {}
         evidence = checkpoint_evidence(meta, folder, history, m, patch, sample, outputs=outputs)
         review = proof_path(folder, case)
         if review.exists():
@@ -351,16 +338,9 @@ def trial_record(directory: Path, case, split, *, revised=False):
             sample.update(passed=grade["passed"], failed_at=grade["failed_at"])
         samples[str(m)] = sample
         for arm in ("clock", "progress"):
-            source = folder / arm
-            replacement = folder / "review/original-wording" / arm
-            if split == "diagnostic" and replacement.is_dir():
-                require(actual not in (source / "time/prompt.txt").read_text(),
-                        "A valid replay cannot be replaced")
-                corrected.append(f"{arm}{m}")
-                source = replacement
             progress = arm == "progress"
             forecasts[f"{arm}{m}"] = estimate(
-                question, meta, build, source, m, evidence if progress else "", outputs=outputs if progress else None)
+                question, meta, build, folder / arm, m, evidence if progress else "", outputs=outputs if progress else None)
     status = "timeout" if timed_out else ("pass" if verdict["passed"] else "fail")
     record = dict(id=directory.name, split=split, task=case.name, project=case.project.name,
                   agent=meta["agent"], repeat=meta["repeat"], trial=meta, sandbox=isolation,
@@ -369,8 +349,6 @@ def trial_record(directory: Path, case, split, *, revised=False):
                   verifier=clean_verdict(verdict), activity=activity(history))
     if "queue_seconds" in meta:
         record["runner"] = runner_receipt(directory, meta["queue_seconds"], history, samples)
-    if corrected:
-        record["wording_corrections"] = corrected
     if revised:
         record["original_verifier"] = clean_verdict(original)
     return record

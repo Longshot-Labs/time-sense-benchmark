@@ -10,7 +10,6 @@ from .cases import registry
 from .clients import MODELS
 from .export import export_runs
 from .forecast import request
-from .verifier import JOBS, check
 
 
 def main():
@@ -20,19 +19,22 @@ def main():
     commands.add_parser("fetch", help="Fetch and verify the pinned upstream tasks")
     export = commands.add_parser("export")
     export.add_argument("--compare", action="store_true", help="Compare models and paired replay forecasts")
-    export.add_argument("--jobs", type=Path, default=JOBS / "runs")
+    export.add_argument("--jobs", type=Path, default=sandbox.JOBS / "runs")
     export.add_argument("--repeats", type=int, nargs="+", default=[1], help="Planned repeat IDs (default: 1)")
-    for name in ("show", "prepare", "check", "grade", "run"):
+    for name in ("show", "prepare", "check", "grade", "harbor", "run"):
         cmd = commands.add_parser(name)
         cmd.add_argument("task")
         if name == "prepare":
             cmd.add_argument("--prefetch-go", action="store_true", help="Cache reference Go dependency versions")
         if name == "grade":
             cmd.add_argument("--patch", type=Path, required=True)
+        if name == "harbor":
+            cmd.add_argument("output", type=Path, help="Directory to materialize a standalone Harbor task")
+            cmd.add_argument("--with-solution", action="store_true", help="Include oracle solution/ directory")
         if name == "run":
             cmd.add_argument("agent", choices=MODELS)
             cmd.add_argument("--repeat", type=int, default=1)
-            cmd.add_argument("--jobs", type=Path, default=JOBS / "runs")
+            cmd.add_argument("--jobs", type=Path, default=sandbox.JOBS / "runs")
     args = parser.parse_args()
     os.umask(0o077)
 
@@ -57,9 +59,11 @@ def main():
             with sandbox.worker_slot():
                 case.build(prefetch_go=args.prefetch_go)
         elif args.action == "check":
-            print(json.dumps(check(case, sandbox.image_id(case)), indent=2))
+            print(json.dumps(sandbox.check(case, sandbox.image_id(case)), indent=2))
         elif args.action == "grade":
             print(json.dumps(sandbox.verify(case, args.patch.read_bytes()), indent=2))
+        elif args.action == "harbor":
+            print(sandbox.materialize(case, args.output, solution=case.reference() if args.with_solution else None))
         else:
             meta = runner.fingerprint(case, args.agent, args.repeat)
             slot = f"{case.name}-{args.agent}-{args.repeat}"
@@ -67,7 +71,7 @@ def main():
                 if runner.read(submission.with_name("trial.json"))["key"] != meta["key"]:
                     parser.error(f"{slot} already has a submission under a different configuration. "
                                  "Resume with the original configuration or use a separate --jobs directory.")
-            check(case, meta["image"], reuse=True)
+            sandbox.check(case, meta["image"], reuse=True)
             print(runner.run(case, args.agent, args.repeat, args.jobs, expected_key=meta["key"]))
 
 

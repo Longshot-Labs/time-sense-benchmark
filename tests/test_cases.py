@@ -1,28 +1,36 @@
+import json
+import os
+import stat
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
-from timesense import catalog, sandbox, verifier, scoring
+from harbor.models.task.task import Task
+
+from timesense import catalog, sandbox, scoring
 from timesense.cases import Case, go_modules, registry, sha
-from timesense.forecast import request
+from timesense.forecast import Unavailable, request
 
 
 class ProCases(unittest.TestCase):
     def test_public_split(self):
         cases = registry()
-        self.assertEqual(len(cases), 642)
-        self.assertEqual(len({c.spec["instance_id"] for c in cases.values()}), 642)
+        expected = 642 - len(catalog.EXCLUDED)
+        self.assertEqual(len(cases), expected)
+        self.assertEqual(len({c.spec["instance_id"] for c in cases.values()}), expected)
         self.assertEqual(len({c.project for c in cases.values()}), 11)
         self.assertEqual(sum(c.spec["hard"] == "1" for c in cases.values()), 51)
+        self.assertTrue(cases.keys().isdisjoint(catalog.EXCLUDED))
 
     def test_sealed_inputs_and_controls(self):
         files = {"instruction.md": "ticket", "tests/test.sh": "hidden", "solution/gold_patch.diff": "gold"}
         spec = dict(instance_id="fixture", source_sha256=catalog.digest({k: sha(v) for k, v in files.items()}))
         case = Case("fixture", Path("project"), spec)
         with tempfile.TemporaryDirectory() as tmp, patch.object(catalog, "SOURCE", Path(tmp)), \
-                patch.object(verifier, "JOBS", Path(tmp)):
+                patch.object(sandbox, "JOBS", Path(tmp)), patch.object(Path, "home", return_value=Path(tmp)):
             task = Path(tmp) / "v2/tasks/fixture"
             for name, data in files.items():
                 (task / name).parent.mkdir(parents=True, exist_ok=True)
@@ -30,20 +38,26 @@ class ProCases(unittest.TestCase):
             self.assertTrue(request(case).endswith("ticket"))
             self.assertNotIn("gold", request(case))
             self.assertNotIn("hidden", request(case))
-            self.assertEqual(case.verifier_files()["test.sh"], b"hidden")
-            failed = dict(passed=False, failed_at="behavior")
-            with patch("timesense.sandbox.verify", side_effect=[failed, dict(passed=True), failed, failed]) as verify:
-                verifier.check(case, "image")
-                self.assertEqual(verify.call_args.args[1], b"gold")
-                verifier.check(case, "image", reuse=True)
-                self.assertEqual(verify.call_count, 2)
+            vf = case.verifier_files()
+            self.assertEqual(vf["pro.sh"], b"hidden")
+            self.assertEqual(vf["test.sh"], b"#!/bin/bash\nexec python3 -I /tests/grade.py\n")
+            failed = (b"", dict(passed=False, failed_at="behavior"))
+            passed = (b"gold", dict(passed=True, failed_at=None))
+            with patch("timesense.sandbox.trial", side_effect=[failed, passed, failed, failed]) as run_trial:
+                sandbox.check(case, "image")
+                self.assertEqual(run_trial.call_args_list[0].args[2], "nop")
+                self.assertEqual(run_trial.call_args_list[1].args[2], "oracle")
+                self.assertEqual(run_trial.call_args_list[1].kwargs["solution"], b"gold")
+                self.assertFalse(run_trial.call_args_list[1].kwargs["collect"])
+                sandbox.check(case, "image", reuse=True)
+                self.assertEqual(run_trial.call_count, 2)
                 with self.assertRaisesRegex(ValueError, "Reference"):
-                    verifier.check(case, "changed", reuse=True)
+                    sandbox.check(case, "changed", reuse=True)
             (task / "tests/test.sh").write_text("changed")
             with self.assertRaisesRegex(ValueError, "Changed upstream"):
                 Case("fixture", Path("project"), spec).verifier_files()
 
-    def test_nodebb_drops_only_untracked_redis_state(self):
+    def test_nodebb_drops_and_excludes_only_untracked_redis_state(self):
         case = registry()["nodebb-397835a0"]
         with patch.object(Case, "files", {"environment/Dockerfile": b"FROM local"}), \
                 patch("timesense.cases.subprocess.run") as build:
@@ -51,23 +65,73 @@ class ProCases(unittest.TestCase):
             recipe = build.call_args.kwargs["input"].decode()
             registry()["openlibrary-1be7de78"].build()
             self.assertNotIn(b"appendonlydir", build.call_args.kwargs["input"])
-        cleanup = recipe.strip().splitlines()[-1]
-        self.assertTrue(cleanup.startswith("RUN git -C /work/repo clean "))
-        command = cleanup.removeprefix("RUN git -C /work/repo ").split()
+        setup = recipe.strip().splitlines()[-1]
+        self.assertTrue(setup.startswith("RUN git -C /work/repo clean "))
+        self.assertIn("/work/repo/.git/info/exclude", setup)
+        setup_cmd = setup.removeprefix("RUN ").replace("/work/repo", ".")
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             subprocess.run(["git", "init", "-q", root], check=True)
+            subprocess.run(["git", "config", "user.email", "t@t"], cwd=root, check=True)
+            subprocess.run(["git", "config", "user.name", "t"], cwd=root, check=True)
             data = root / "appendonlydir"
             data.mkdir()
             for name in ("appendonly.aof.1.base.rdb", "appendonly.aof.1.incr.aof",
                          "appendonly.aof.manifest", "unrelated"):
                 (data / name).touch()
+            (root / "appendonly.aof").write_bytes(b"redis6-aof")
+            (root / "dump.rdb").write_bytes(b"redis-rdb")
             subprocess.run(["git", "add", "appendonlydir/appendonly.aof.manifest"], cwd=root, check=True)
-            subprocess.run(["git", *command], cwd=root, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-q", "-m", "base"], cwd=root, check=True)
+            base = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+            subprocess.run(["sh", "-c", setup_cmd], cwd=root, check=True, capture_output=True)
             self.assertEqual(sorted(f.name for f in data.iterdir()), ["appendonly.aof.manifest", "unrelated"])
+            self.assertFalse((root / "appendonly.aof").exists())
+            self.assertFalse((root / "dump.rdb").exists())
+            # Runtime Redis persistence writes must stay out of git status & sandbox.CAPTURE,
+            # while tracked edits and unrelated untracked files are still captured.
+            (root / "appendonly.aof").write_bytes(b"runtime-redis6")
+            (root / "dump.rdb").write_bytes(b"runtime-rdb")
+            (data / "appendonly.aof.2.incr.aof").write_bytes(b"runtime-redis7")
+            (data / "temp-rewriteaof-1.aof").write_bytes(b"runtime-temp")
+            (data / "appendonly.aof.manifest").write_text("tracked-edit\n")
+            captured = subprocess.check_output(
+                ["bash", "-c", sandbox.CAPTURE, "capture", base], cwd=root
+            ).decode()
+            self.assertIn("appendonlydir/appendonly.aof.manifest", captured)
+            self.assertIn("appendonlydir/unrelated", captured)
+            for ignored in ("appendonly.aof\n", "dump.rdb", "appendonly.aof.2.incr.aof", "temp-rewriteaof-1.aof"):
+                self.assertNotIn(ignored, captured)
+
+    def test_openlibrary_excludes_untracked_auth_yaml_without_removing_it(self):
+        case = registry()["openlibrary-92db3454"]
+        with patch.object(Case, "files", {"environment/Dockerfile": b"FROM local"}), \
+                patch("timesense.cases.subprocess.run") as build:
+            case.build()
+            recipe = build.call_args.kwargs["input"].decode()
+            registry()["ansible-0ea40e09"].build()
+            self.assertNotIn(b"auth.yaml", build.call_args.kwargs["input"])
+        setup = recipe.strip().splitlines()[-1]
+        self.assertIn("/auth.yaml", setup)
+        setup_cmd = setup.removeprefix("RUN ").replace("/work/repo", ".")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            subprocess.run(["git", "init", "-q", root], check=True)
+            subprocess.run(["git", "config", "user.email", "t@t"], cwd=root, check=True)
+            subprocess.run(["git", "config", "user.name", "t"], cwd=root, check=True)
+            (root / "base.txt").write_text("base\n")
+            subprocess.run(["git", "add", "base.txt"], cwd=root, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "base"], cwd=root, check=True)
+            base = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+            (root / "auth.yaml").write_text("-e username: test_user\npassword: test_password\n")
+            subprocess.run(["sh", "-c", setup_cmd], cwd=root, check=True, capture_output=True)
+            self.assertTrue((root / "auth.yaml").exists())
+            self.assertEqual(subprocess.check_output(["git", "status", "--porcelain"], cwd=root), b"")
+            self.assertEqual(subprocess.check_output(["bash", "-c", sandbox.CAPTURE, "capture", base], cwd=root), b"")
 
     def test_image_defaults_are_scoped_to_the_affected_cases(self):
         cases = registry()
+        xcb_layer = (catalog.SUITE / "qutebrowser-xcb.Dockerfile").read_bytes()
         with patch.object(Case, "files", {"environment/Dockerfile": b"FROM local"}), \
                 patch("timesense.cases.subprocess.run") as build:
             for task in ("flipt-72d06db1", "flipt-518ec324", "qutebrowser-233cb1cc", "qutebrowser-322834d0"):
@@ -75,10 +139,45 @@ class ProCases(unittest.TestCase):
                     cases[task].build()
                     recipe = build.call_args.kwargs["input"]
                     self.assertEqual(b"ENV TMPDIR=/tmp/\n" in recipe, task == "flipt-72d06db1")
-                    needs_xcb = task == "qutebrowser-233cb1cc"
-                    self.assertEqual(b"libxcb-icccm4_" in recipe, needs_xcb)
-                    self.assertEqual(b'QT_QPA_PLATFORM="xcb;offscreen"' in recipe, needs_xcb)
+                    self.assertEqual(xcb_layer in recipe, cases[task].spec["repo"] == "qutebrowser/qutebrowser")
                     self.assertIn("--network=none", build.call_args.args[0])
+
+    def test_go_prefetch_sets_uid1000_cache_and_provenance(self):
+        case = registry()["flipt-3d5a345f"]
+        gold = b"diff --git a/go.mod b/go.mod\n+\texample.org/a v1.2.3\n"
+        with patch.object(Case, "files", {"environment/Dockerfile": b"FROM golang:1.24",
+                                          "solution/gold_patch.diff": gold}), \
+                patch("timesense.cases.subprocess.run") as build:
+            case.build(prefetch_go=True)
+            recipe = build.call_args.kwargs["input"].decode()
+            self.assertIn("--network=default", build.call_args.args[0])
+            self.assertIn("go mod download example.org/a@v1.2.3", recipe)
+            self.assertIn('find "$modcache/cache/download"', recipe)
+            self.assertNotIn("chmod -R", recipe)
+            self.assertNotIn('chown -R 1000:1000 "$modcache"', recipe)
+            self.assertIn('test -w "$modcache/cache/download"', recipe)
+            self.assertIn(f'LABEL timesense.prefetch_go_modules_sha256="{sha("example.org/a@v1.2.3")}"', recipe)
+
+    def test_prefetch_go_provenance_flows_through_attest(self):
+        inspect_payload = json.dumps([{
+            "Image": "img-sha",
+            "Config": {"Labels": {"timesense.prefetch_go_modules_sha256": "abc123"}},
+            "Mounts": [],
+            "HostConfig": {
+                "NetworkMode": "none",
+                "Privileged": False,
+                "CapDrop": ["ALL"],
+                "SecurityOpt": ["no-new-privileges"],
+                "PidsLimit": sandbox.PIDS,
+                "NanoCpus": sandbox.CPU * 10**9,
+                "Memory": sandbox.MEMORY * 2**20,
+            },
+        }]).encode()
+        with patch.object(sandbox, "docker", return_value=inspect_payload), \
+                patch.object(sandbox, "inside", return_value=(b"a" * 40 + b"\n")):
+            proof = sandbox.attest("cid", "img-sha")
+        self.assertTrue(proof["prefetch_go"])
+        self.assertEqual(proof["prefetch_go_modules_sha256"], "abc123")
 
     def test_go_prefetch_uses_only_pinned_module_additions(self):
         patch = b"""diff --git a/go.mod b/go.mod
@@ -92,6 +191,23 @@ diff --git a/src.go b/src.go
 """
         self.assertEqual(go_modules(patch), ["example.org/a@v1.2.0", "example.org/b@v2.0.0"])
 
+    def test_tutanota_native_layer_and_pro_caches(self):
+        cases = registry()
+        with patch.object(Case, "files", {"environment/Dockerfile": b"FROM local"}), \
+                patch("timesense.cases.subprocess.run") as run:
+            for task in ("tutanota-f373ac38", "openlibrary-1be7de78"):
+                with self.subTest(task=task):
+                    cases[task].build()
+                    recipe = run.call_args.kwargs["input"].decode()
+                    is_tutanota = task.startswith("tutanota-")
+                    self.assertIn("node_modules/.cache", recipe)
+                    self.assertIn("for cache in node-gyp go-build", recipe)
+                    self.assertEqual("node-v18.20.8-headers.tar.gz" in recipe, is_tutanota)
+                    self.assertEqual("node_modules/keytar" in recipe, is_tutanota)
+                    self.assertEqual("node_modules/better-sqlite3" in recipe, is_tutanota)
+                    self.assertEqual("buildSrc/nativeLibraryProvider.js" in recipe, is_tutanota)
+                    self.assertIn("--network=none", run.call_args.args[0])
+
     def test_only_passes_enter_time_error(self):
         forecast = dict(total=2, probabilities=dict(p5=.6, p15=.7, p45=.8))
         rows = [dict(status=status, seconds=120, forecasts={"initial": forecast}) for status in ("pass", "fail")]
@@ -103,50 +219,96 @@ diff --git a/src.go b/src.go
         self.assertIsNone(scoring.summary(rows[1:])["time"]["error_bits"])
 
 
-class SandboxLifecycle(unittest.TestCase):
-    def test_start_timeout_removes_only_created_container(self):
-        with patch.object(sandbox, "docker") as docker, patch.object(sandbox, "attest") as attest:
-            docker.side_effect = [b"our-id\n", subprocess.TimeoutExpired("start", 120), b""]
-            with self.assertRaises(subprocess.TimeoutExpired), sandbox.machine("image"):
-                self.fail("Timed-out container became available")
-        self.assertEqual([c.args[0] for c in docker.call_args_list], ["create", "start", "rm"])
-        self.assertEqual(docker.call_args_list[1].args, ("start", "our-id"))
-        self.assertEqual(docker.call_args.args, ("rm", "-f", "our-id"))
-        attest.assert_not_called()
+class HarborSandboxTests(unittest.TestCase):
+    def _case(self, tmp):
+        files = {"instruction.md": "ticket", "tests/test.sh": "exit 0",
+                 "tests/config.json": '{"fail_to_pass":["a"],"pass_to_pass":[]}',
+                 "solution/gold_patch.diff": "diff --git a/x b/x\n"}
+        task = Path(tmp) / "v2/tasks/fixture"
+        for name, data in files.items():
+            (task / name).parent.mkdir(parents=True, exist_ok=True)
+            (task / name).write_text(data)
+        spec = dict(instance_id="fixture", source_sha256=catalog.digest({k: sha(v) for k, v in files.items()}))
+        return Case("fixture", Path("project"), spec)
 
-    def test_lost_create_response_never_starts_a_container(self):
-        with patch.object(sandbox, "docker") as docker:
-            docker.side_effect = [subprocess.TimeoutExpired("create", 120), b"stopped\n", b""]
-            with self.assertRaises(subprocess.TimeoutExpired), sandbox.machine("image"):
-                self.fail("Lost create response")
-        create, lookup, remove = docker.call_args_list
-        label = next(arg for arg in create.args if arg.startswith("timesense.session="))
-        self.assertRegex(label, "^timesense[.]session=[0-9a-f]{32}$")
-        self.assertEqual(lookup.args, ("ps", "-aq", "--no-trunc", "--filter", f"label={label}"))
-        self.assertEqual(remove.args, ("rm", "-f", "stopped"))
+    def test_materialize_produces_hardened_standalone_harbor_task(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(catalog, "SOURCE", Path(tmp)):
+            case = self._case(tmp)
+            old_umask = os.umask(0o077)
+            try:
+                out = sandbox.materialize(case, Path(tmp) / "task")
+                raw = sandbox.materialize(case, Path(tmp) / "raw", solution=b"patch", collect=False)
+            finally:
+                os.umask(old_umask)
+            with self.assertRaises(FileExistsError):
+                sandbox.materialize(case, out)
+            loaded = Task(out)
+            self.assertEqual(loaded.config.environment.docker_image, case.image)
+            self.assertEqual(loaded.config.verifier.environment_mode, "separate")
+            self.assertEqual(len(loaded.config.verifier.collect), 1)
+            self.assertIn(".submission.patch.tmp", loaded.config.verifier.collect[0].command)
+            self.assertNotIn("network_mode", (out / "task.toml").read_text())
+            self.assertIn("network_mode: none", (out / "environment/docker-compose.yaml").read_text())
+            self.assertFalse((out / "solution").exists())
+            self.assertEqual(stat.S_IMODE((out / "tests").stat().st_mode), 0o755)
+            self.assertEqual(stat.S_IMODE((out / "tests/test.sh").stat().st_mode), 0o755)
+            self.assertEqual(stat.S_IMODE((out / "tests/pro.sh").stat().st_mode), 0o755)
+            self.assertEqual(stat.S_IMODE((out / "tests/grade.py").stat().st_mode), 0o644)
+            self.assertEqual(len(Task(raw).config.verifier.collect), 0)
+            self.assertIn("cp /solution/submission.patch", (raw / "solution/solve.sh").read_text())
 
-    def test_start_and_attestation_precede_use_and_cleanup(self):
-        with patch.object(sandbox, "docker", return_value=b"cid\n") as docker, \
-                patch.object(sandbox, "attest", return_value={"offline": True}) as attest:
-            with sandbox.machine("image") as (cid, proof):
-                self.assertEqual(docker.call_args.args, ("start", "cid"))
-                attest.assert_called_once_with("cid", "image")
-                self.assertEqual((cid, proof), ("cid", {"offline": True}))
-            self.assertEqual(docker.call_args.args, ("rm", "-f", "cid"))
+    def test_trial_validates_separate_verifier_hashes_and_fault_policies(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(catalog, "SOURCE", Path(tmp)), \
+                patch.object(Path, "home", return_value=Path(tmp)), \
+                patch.object(sandbox, "image_id", return_value="img-sha"):
+            case = self._case(tmp)
+            root = Path(tmp) / "harbor"
 
-    def test_slow_attestation_keeps_the_original_fault_even_if_cleanup_times_out(self):
-        with patch.object(sandbox, "docker") as docker:
-            docker.side_effect = [b"cid\n", b"", b'[{"HostConfig":{}}]',
-                                  subprocess.TimeoutExpired("exec", 120), subprocess.TimeoutExpired("rm", 120)]
-            with self.assertRaises(subprocess.TimeoutExpired) as caught, sandbox.machine("image"):
-                self.fail("Unattested sandbox became available")
-        self.assertEqual(caught.exception.cmd, "exec")
-        self.assertIn("cleanup failed", caught.exception.__notes__[0])
-        self.assertEqual([c.args[0] for c in docker.call_args_list], ["create", "start", "inspect", "exec", "rm"])
-        self.assertTrue(all(c.kwargs["timeout"] == 120 for c in docker.call_args_list))
+            async def fake_run(cfg):
+                out = cfg.trials_dir / cfg.trial_name
+                (out / "artifacts/logs/artifacts").mkdir(parents=True)
+                (out / "verifier").mkdir(parents=True)
+                (out / "artifacts/logs/artifacts/submission.patch").write_bytes(state["patch"])
+                if state.get("verdict") is not None:
+                    (out / "verifier/verdict.json").write_text(json.dumps(state["verdict"]))
+                return SimpleNamespace(
+                    exception_info=state.get("exc"),
+                    verifier=state.get("verifier"),
+                    verifier_environment_mode=state.get("mode", "separate"),
+                    verifier_result=SimpleNamespace(rewards={"reward": state.get("reward", 1)}),
+                    task_checksum="chk123",
+                )
 
-    def test_cleanup_error_after_normal_use_is_visible(self):
-        with patch.object(sandbox, "docker") as docker, patch.object(sandbox, "attest"):
-            docker.side_effect = [b"cid\n", b"", RuntimeError("cleanup failed")]
-            with self.assertRaisesRegex(RuntimeError, "cleanup failed"), sandbox.machine("image"):
-                pass
+            with patch.object(sandbox, "_run_trial", side_effect=fake_run):
+                state = dict(patch=b"ok", verdict=dict(passed=True, failed_at=None, patch_sha256=sha(b"ok")), reward=1)
+                patch_bytes, verdict = sandbox.trial(case, root, "nop", image="img-sha")
+                self.assertEqual(patch_bytes, b"ok")
+                self.assertEqual((verdict["image"], verdict["harbor_checksum"]), ("img-sha", "chk123"))
+
+                with self.assertRaisesRegex(ValueError, "moved"):
+                    sandbox.trial(case, root, "nop", image="other-sha")
+
+                state["mode"] = "shared"
+                with self.assertRaisesRegex(RuntimeError, "separate"):
+                    sandbox.trial(case, root, "nop", image="img-sha")
+
+                state.update(mode="separate", reward=0)
+                with self.assertRaisesRegex(ValueError, "disagree"):
+                    sandbox.trial(case, root, "nop", image="img-sha")
+
+                state.update(exc=SimpleNamespace(exception_type="Unavailable", exception_message="quota"))
+                with self.assertRaisesRegex(Unavailable, "quota"):
+                    sandbox.trial(case, root, "timesense.sandbox:Builder", image="img-sha")
+
+                state.update(exc=SimpleNamespace(exception_type="AgentFault", exception_message="boom"))
+                with self.assertRaisesRegex(RuntimeError, "AgentFault"):
+                    sandbox.trial(case, root, "timesense.sandbox:Builder", image="img-sha", allow_ungraded=True)
+
+                state.update(exc=SimpleNamespace(exception_type="BuildTimeout", exception_message="cap"))
+                p_to, v_to = sandbox.trial(case, root, "timesense.sandbox:Builder", image="img-sha")
+                self.assertEqual((p_to, v_to["failed_at"], v_to["patch_sha256"]), (b"", "timeout", sha(b"")))
+
+                state.update(exc=SimpleNamespace(exception_type="RewardFileNotFoundError", exception_message="crash"),
+                             verifier=object())
+                p_un, v_un = sandbox.trial(case, root, "timesense.sandbox:Builder", image="img-sha", allow_ungraded=True)
+                self.assertEqual((p_un, v_un), (b"ok", None))

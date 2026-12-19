@@ -1,7 +1,7 @@
 import unittest
+from types import SimpleNamespace
 
 from timesense.recognition import classify, measure, parse, prompt
-from timesense.runner import Question
 
 
 class RecognitionTests(unittest.TestCase):
@@ -17,7 +17,7 @@ class RecognitionTests(unittest.TestCase):
             self.assertIsNone(parse(invalid))
 
     def test_both_prompts_supply_exact_boundaries_and_same_choice_order(self):
-        case = Question("Prepared environment", "Change one function.")
+        case = SimpleNamespace(environment="Prepared environment", ticket="Change one function.")
         clock = prompt(case, 2, 7.25, "key")
         work = prompt(case, 2, 7.25, "key", "added one line")
         self.assertIn("between 3.625 and 14.50 minutes", clock)

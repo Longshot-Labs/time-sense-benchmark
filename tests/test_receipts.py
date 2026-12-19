@@ -6,8 +6,7 @@ from unittest.mock import patch
 
 from timesense.cases import dump, sha
 from timesense.receipts import snapshot
-from timesense.runner import read
-from timesense.verifier import grade
+from timesense.runner import grade, read
 
 
 class ReceiptTests(unittest.TestCase):
@@ -55,12 +54,15 @@ class ReceiptTests(unittest.TestCase):
         dump(self.folder / "submission.json", dict(status="completed", sha256=sha(raw)))
         meta = dict(image="local", grader=self.case.grader_digest)
         with (patch("timesense.sandbox.image_id", return_value="local"),
-              patch("timesense.sandbox.verify", return_value={"passed": True}) as verify,
+              patch("timesense.sandbox.verify", return_value={"passed": True, "patch_sha256": sha(raw)}) as verify,
               patch("timesense.runner.call") as call, patch("builtins.print")):
             grade(self.case, meta, self.folder)
             verify.assert_called_once_with(self.case, raw, "local")
             call.assert_not_called()
             self.assertTrue(read(self.folder / "verdict.json")["passed"])
+            verify.return_value = {"passed": True, "patch_sha256": sha(b"tampered")}
+            with self.assertRaisesRegex(ValueError, "differ"):
+                grade(self.case, meta, self.folder)
             (self.folder / "submission.patch").write_bytes(b"later edit")
             with self.assertRaisesRegex(ValueError, "changed"):
                 grade(self.case, meta, self.folder)

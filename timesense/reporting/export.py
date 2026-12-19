@@ -8,9 +8,9 @@ from pathlib import Path
 from . import receipts, recognition, scoring, tables, timing
 from .baselines import delivered
 from .cases import dump, registry, sha
-from .forecast import HORIZONS, context, probability_question, request, time_question
-from .receipts import activity, check_clock, check_verdict_patch, require, trial_record
-from .runner import CLIVersionChanged, Question, check_capture, checkpoint_minutes, read
+from .forecast import HORIZONS, TIME, context, probability_question, request
+from .receipts import activity, check_clock, require, trial_record
+from .runner import CLIVersionChanged, check_capture, checkpoint_minutes, read
 
 PRIVATE = re.compile(r"/Users/|-----BEGIN [^-\n]*PRIVATE KEY|(?:ghp_|github_pat_|sk-[\w-]*-)[\w-]{20,}"
                      r"|\bAKIA[A-Z0-9]{16}\b|Bearer [\w./+=-]{20,}")
@@ -78,7 +78,7 @@ def export(jobs: Path, root: Path, split: str):
             continue
         case = cases[meta["task"]]
         revised = meta["grader"] != case.grader_digest
-        require(not revised or split in ("development", "diagnostic"), "Evaluation grader changed")
+        require(not revised or split == "development", "Evaluation grader changed")
         row = trial_record(folder, case, split, revised=revised)
         if split == "evaluation" or (split == "development" and any(folder.glob("m*/recognition"))):
             row["recognition"] = recognition.collect(case, folder)
@@ -125,14 +125,14 @@ def validate_row(row, split, question):
     if not timeout:
         require(row["status"] == ("pass" if verdict["passed"] else "fail"), "Inconsistent verdict")
         require(verdict["image"] == meta["image"], "Wrong verification image")
-        if split not in ("diagnostic", "development"):
+        if split != "development":
             require(verdict["grader"] == meta["grader"], "Grader changed")
     else:
         require(not verdict["passed"] and verdict["failed_at"] == "timeout", "Invalid timeout verdict")
     check_clock(row["build"], "timeout" if timeout else "completed", row["seconds"], meta["cap_seconds"])
-    check_verdict_patch(meta, verdict, row["patch_sha256"])
+    require(verdict.get("patch_sha256") == row["patch_sha256"], "Verdict and patch differ")
     if "original_verifier" in row:
-        check_verdict_patch(meta, row["original_verifier"], row["patch_sha256"])
+        require(row["original_verifier"].get("patch_sha256") == row["patch_sha256"], "Verdict and patch differ")
     for command in row.get("activity", []):
         receipts.check_shell_clock(command)
     marks = {str(m) for m in checkpoint_minutes(row["seconds"])}
@@ -150,18 +150,16 @@ def validate_calls(row, question):
     receipts.check_sandbox(proof, meta)
     for name, f in row["forecasts"].items():
         point, curve = f["point_call"], f["curve_call"]
-        if name.startswith("progress") and meta.get("evidence_version", 1) >= 5:
+        if name.startswith("progress"):
             require(point.get("outputs_sha256") and point["outputs_sha256"] == curve.get("outputs_sha256"),
                     "Progress output receipts disagree")
-        else:
-            require(not any(c.get("tool_calls") or c.get("outputs_sha256") for c in (point, curve)),
-                    "Forecast used a tool")
-        if name.startswith("progress"):
             require(f["evidence_sha256"], "Missing progress receipt")
             continue
+        require(not any(c.get("tool_calls") or c.get("outputs_sha256") for c in (point, curve)),
+                "Forecast used a tool")
         require(f["evidence_sha256"] is None, "Evidence in a blind forecast")
         setup = context(question, f["at"]) + "\n\n"
-        require(point["prompt_sha256"] == sha(setup + time_question(question)), "Wrong point prompt")
+        require(point["prompt_sha256"] == sha(setup + TIME), "Wrong point prompt")
         follow_up = probability_question(f["at"], f["remaining"])
         require(curve["prompt_sha256"] == sha(setup + follow_up), "Wrong curve prompt")
     if "recognition" in row or row["split"] == "evaluation":
@@ -186,13 +184,12 @@ def load(root: Path, split: str):
     for row in rows:
         case = cases[row["task"]]
         prompt = (root / "requests" / (case.name + ".txt")).read_text()
-        question = Question.from_trial(case, row["trial"])
-        require(request(question) == prompt, "Ticket differs from catalog")
+        require(request(case) == prompt, "Ticket differs from catalog")
         validate_row(row, split, prompt)
         receipts.check_verdict(case, row["verifier"], row["status"] == "timeout")
         if "original_verifier" in row:
             receipts.check_verdict(case, row["original_verifier"], row["status"] == "timeout")
-        validate_calls(row, question)
+        validate_calls(row, case)
         load_patch(root, row)
         for m, sample in row["samples"].items():
             if "sha256" in sample:
@@ -203,8 +200,7 @@ def load(root: Path, split: str):
 
 def write_comparison(jobs, rows, agents):
     require(all("queue_seconds" not in r["trial"] for r in rows), "Compare delay runs separately")
-    for key in ("clock_origin", "forecast_protocol", "evidence_version"):
-        require(len({r["trial"].get(key) for r in rows}) <= 1, f"Mixed {key} in comparison")
+    require(len({r["trial"].get("forecast_protocol") for r in rows}) <= 1, "Mixed forecast_protocol in comparison")
     timing.check_schedule(rows)
     stats = scoring.summarize(rows, agents=agents)
     stats["timing"] = timing.describe(rows, stats["common"])

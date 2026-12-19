@@ -8,7 +8,7 @@ If work is still in progress at two or five minutes, two fresh sessions estimate
 
 ## Run a ticket
 
-Time Sense runs [SWE-bench Pro V2](tasks/swe-bench-pro-v2/). Choose from [642 tickets across 11 repositories](tasks/swe-bench-pro-v2/cases.csv), including 51 in the HARD-51 subset. With [uv](https://docs.astral.sh/uv/) and Docker, run these checks without a model.
+Time Sense runs [SWE-bench Pro V2](tasks/swe-bench-pro-v2/). Browse the [runnable tickets across 11 repositories](tasks/swe-bench-pro-v2/cases.csv), including all 51 in the HARD-51 subset. With [uv](https://docs.astral.sh/uv/) and Docker, run these checks without a model.
 
 ```sh
 uv run --locked python -m timesense list --hard

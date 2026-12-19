@@ -29,12 +29,9 @@ def peak_concurrency(calls):
     return max(accumulate(delta for _, delta in sorted(edges)), default=0)
 
 
-def check_schedule(rows, *, workers=None):
+def check_schedule(rows, *, workers=1):
     """Allow one build per worker and one call at a time per system."""
     rows = list(rows)
-    if workers is None:
-        # The archived Harbor study allowed two workers, including its queue block.
-        workers = 2 if all(r.get("trial", {}).get("engine") == "harbor" for r in rows) else 1
     systems = defaultdict(list)
     for row in rows:
         for call in trial_calls(row):

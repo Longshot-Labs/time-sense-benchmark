@@ -8,13 +8,13 @@ import tempfile
 import unittest
 from importlib.util import find_spec
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from timesense import clients, history
 from timesense.cases import ROOT, sha
 from timesense.cli_adapters import MCP_TIMEOUT_SECONDS, _agy_read_scope, _launch, run_antigravity
-from timesense.forecast import CAP, EVIDENCE_VERSION, HORIZONS, forecast, parse, prefix, request
-from timesense.runner import Question, checkpoint_evidence
+from timesense.forecast import CAP, HORIZONS, forecast, parse, prefix, request
 
 
 class DeskTests(unittest.TestCase):
@@ -46,6 +46,100 @@ class DeskTests(unittest.TestCase):
             self.assertEqual(subprocess.check_output(bash, cwd=repo, env=env), f"{repo}/lib:/deps".encode())
             env.pop("PYTHONPATH")
             self.assertEqual(subprocess.check_output(bash, cwd=repo, env=env), f"{repo}/lib".encode())
+            (repo / "test/lib").mkdir(parents=True)
+            self.assertEqual(subprocess.check_output(bash, cwd=repo, env=env), f"{repo}/lib:{repo}/test/lib".encode())
+
+    def test_shell_prefers_openlibrary_and_qutebrowser_checkouts(self):
+        from timesense.desk import shell_command
+
+        cmd = shell_command('cd / && printf "%s|%s" "${PYTHONPATH:-}" "${OL_CONFIG:-}"', 5)
+        bash = cmd[cmd.index("/bin/bash"):]
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp).resolve()
+            env = {k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", "OL_CONFIG")}
+            (repo / "openlibrary").mkdir()
+            (repo / "openlibrary/__init__.py").touch()
+            (repo / "conf").mkdir()
+            (repo / "conf/openlibrary.yml").touch()
+            self.assertEqual(
+                subprocess.check_output(bash, cwd=repo, env=env),
+                f"{repo}|{repo}/conf/openlibrary.yml".encode(),
+            )
+            env_custom = dict(env, PYTHONPATH="/deps", OL_CONFIG="/custom.yml")
+            self.assertEqual(
+                subprocess.check_output(bash, cwd=repo, env=env_custom),
+                f"{repo}:/deps|/custom.yml".encode(),
+            )
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp).resolve()
+            env = {k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", "OL_CONFIG")}
+            (repo / "qutebrowser").mkdir()
+            (repo / "qutebrowser/__init__.py").touch()
+            self.assertEqual(subprocess.check_output(bash, cwd=repo, env=env), f"{repo}|".encode())
+
+    def test_shell_qutebrowser_worker_parity_defaults(self):
+        from timesense.desk import shell_command
+
+        cmd = shell_command(
+            'printf "%s|%s|%s" "${PYTEST_ADDOPTS:-}" "${QUTE_QT_WRAPPER:-}" "${PYTEST_QT_API:-}"',
+            5,
+        )
+        bash = cmd[cmd.index("/bin/bash"):]
+        base_env = {
+            k: v for k, v in os.environ.items()
+            if k not in ("PYTHONPATH", "PYTEST_ADDOPTS", "QUTE_QT_WRAPPER", "PYTEST_QT_API")
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            repo = root / "repo"
+            stub = root / "stub"
+            (repo / "qutebrowser/qt").mkdir(parents=True)
+            (repo / "qutebrowser/__init__.py").touch()
+            (stub / "_pytest").mkdir(parents=True)
+            (stub / "_pytest/__init__.py").touch()
+            (stub / "_pytest/deprecated.py").write_text("STRICT_OPTION = object()\n")
+            (stub / "PyQt6").mkdir()
+            (stub / "PyQt6/__init__.py").touch()
+
+            # 1. Modern pytest.ini + post-v3.0 machinery.py: untouched.
+            (repo / "pytest.ini").write_text("[pytest]\naddopts = --strict-markers --strict-config\n")
+            (repo / "qutebrowser/qt/machinery.py").write_text("_WRAPPER_OVERRIDE = None\n")
+            env = dict(base_env, PYTHONPATH=str(stub), PYTEST_ADDOPTS="-v --reruns=3")
+            self.assertEqual(subprocess.check_output(bash, cwd=repo, env=env), b"-v --reruns=3||")
+
+            # 2. Legacy --strict + pytest >= 6.2 STRICT_OPTION + pre-v3.0 PyQt5 default on PyQt6-only image.
+            (repo / "pytest.ini").write_text("[pytest]\naddopts = --strict -rfEw\n")
+            (repo / "qutebrowser/qt/machinery.py").write_text('_DEFAULT_WRAPPER = "PyQt5"\n')
+            self.assertEqual(
+                subprocess.check_output(bash, cwd=repo, env=env),
+                b"-v --reruns=3 --override-ini=addopts=|PyQt6|pyqt6",
+            )
+
+            # 3. Idempotent when --override-ini=addopts= or caller QT overrides are already set.
+            env_custom = dict(
+                env,
+                PYTEST_ADDOPTS="-v --override-ini=addopts=",
+                QUTE_QT_WRAPPER="PyQt5",
+                PYTEST_QT_API="pyqt5",
+            )
+            self.assertEqual(
+                subprocess.check_output(bash, cwd=repo, env=env_custom),
+                b"-v --override-ini=addopts=|PyQt5|pyqt5",
+            )
+
+            # 4. --faulthandler-timeout=90 triggers override even without STRICT_OPTION; PyQt5 present skips PyQt6 default.
+            (stub / "_pytest/deprecated.py").write_text("")
+            (stub / "PyQt5").mkdir()
+            (stub / "PyQt5/__init__.py").touch()
+            (repo / "pytest.ini").write_text("[pytest]\naddopts = --strict --faulthandler-timeout=90\n")
+            self.assertEqual(
+                subprocess.check_output(bash, cwd=repo, env=env),
+                b"-v --reruns=3 --override-ini=addopts=||",
+            )
+
+            # 5. Pre-6.2 pytest (no STRICT_OPTION, no --faulthandler-timeout) leaves PYTEST_ADDOPTS untouched.
+            (repo / "pytest.ini").write_text("[pytest]\naddopts = --strict --instafail\n")
+            self.assertEqual(subprocess.check_output(bash, cwd=repo, env=env), b"-v --reruns=3||")
 
     @unittest.skipUnless(shutil.which("timeout"), "Requires the Linux timeout utility")
     def test_timeout_covers_inherited_output_pipe(self):
@@ -59,7 +153,7 @@ class DeskTests(unittest.TestCase):
 
 class ForecastTests(unittest.TestCase):
     def setUp(self):
-        self.case = Question("Linux", "Fix a formatting error.")
+        self.case = SimpleNamespace(environment="Linux", ticket="Fix a formatting error.")
 
     def test_grouped_modules_resolve_without_shadowing(self):
         for path in (ROOT / "timesense").glob("*/*.py"):
@@ -94,13 +188,11 @@ class ForecastTests(unittest.TestCase):
     def test_prose_around_one_forecast(self):
         answer = 'About 3–4 minutes.\n```json\n{"minutes": 3.5}\n```\nIncluding tests.'
         self.assertEqual(parse(answer, ("minutes",)), ({"minutes": 3.5}, None))
-        self.assertIsNone(parse(answer, ("minutes",), allow_prose=False)[0])
         for raw in ('3.5 minutes', '[{"minutes": 3}]', '{"a":{"minutes": 3}}',
                     'Try {"minutes": 3} or {"minutes": 4}', 'Guess {"minutes": 3,}'):
             self.assertIsNone(parse(raw, ("minutes",))[0], raw)
         curve = 'My forecast.\n```json\n{"p15":0.2,"p45":0.9}\n```'
         self.assertEqual(parse(curve, ("p15", "p45")), ({"p15": .2, "p45": .9}, None))
-        self.assertIsNone(parse(curve, ("p15", "p45"), allow_prose=False)[0])
 
     def test_probabilities_are_cumulative(self):
         for values in [(0.4, 0.3, 0.5), (0, 0.2, 1.1), (-0.1, 0.5, 1), (False, 0.5, 1)]:
@@ -158,7 +250,6 @@ class ForecastTests(unittest.TestCase):
         self.assertNotIn("SECRET", visible)
         self.assertNotIn("FUTURE", visible)
         self.assertIn("SECRET", prefix(events, 121))
-        self.assertEqual(prefix(events, 121, version=4), prefix(events, 121, version=1, launch=True))
 
     def test_history_keeps_middle_commands_and_only_reads_frozen_outputs(self):
         events = []
@@ -169,9 +260,8 @@ class ForecastTests(unittest.TestCase):
         text = prefix(events, 120, outputs=outputs)
         self.assertEqual([json.loads(line)["id"] for line in text.splitlines()[1:]], list(outputs))
         self.assertEqual(len(outputs), 20)
-        self.assertNotIn("test10", prefix(events, 120, version=4))
         self.assertNotIn("error", text)
-        self.assertEqual(history.lookup(outputs, "10:500"), 'secret="[REDACTED]" error' + "b" * 500)
+        self.assertEqual(history.lookup(outputs, "10", offset=500), 'secret="[REDACTED]" error' + "b" * 500)
         self.assertIsNone(history.lookup(outputs, "../build/events.jsonl"))
         with (tempfile.TemporaryDirectory() as tmp, patch.object(history, "outputs", outputs, create=True),
               patch.object(history, "log", Path(tmp) / "reads", create=True)):
@@ -191,7 +281,6 @@ class ForecastTests(unittest.TestCase):
             self.assertEqual(read(id="5", offset=0, limit=4), text[:4])
             self.assertEqual(read(id="5", offset=4, limit=4), text[4:8])
             self.assertEqual(read(command="5", start=8), text[8:])
-            self.assertEqual(read(command="5:4", limit=4), text[4:8])
             self.assertEqual(read(command="6", limit=2), "No such output at this checkpoint.")
             saved = history.log.read_bytes()
             for invalid in ({"extra": True}, {"limit": False}, {"offset": -1}, {"id": "6"},
@@ -204,7 +293,7 @@ class ForecastTests(unittest.TestCase):
         text = "Ω" * 8_001 + "last" * 501
         outputs = {"diff": text}
         limit = clients.REPLAY_INLINE_LIMITS["antigravity-cli"]
-        page = history.lookup(outputs, "diff:1", inline_limit=limit)
+        page = history.lookup(outputs, "diff", offset=1, inline_limit=limit)
         self.assertEqual(page, text[1:8001] + '\n[Total length 10005 characters. '
                          'Continue with read_output(command="diff", offset=8001).]')
         self.assertEqual(history.lookup(outputs, "diff", offset=8001, inline_limit=limit), text[8001:])
@@ -215,8 +304,6 @@ class ForecastTests(unittest.TestCase):
     def test_edit_between_snapshot_and_cutoff(self):
         events = [dict(id=1, start=118.95, command="write source files"),
                   dict(id=1, end=119.26, result="Exit 0")]
-        old = prefix(events, 120, b"", version=3)
-        self.assertTrue(old.endswith("Current file changes (excerpt)\n[no changes]"))
         visible = prefix(events, 120, b"", captured=(117.00, 118.15))
         self.assertIn('"end": 119.26', visible)
         self.assertIn("117.00–118.15s", visible)
@@ -254,32 +341,6 @@ class ForecastTests(unittest.TestCase):
         self.assertIn("returned", late)
         self.assertNotIn("partial", late)
         self.assertIn("partial", prefix(events, 300))
-
-    def test_older_agy_builds_use_safe_output_on_first_replay(self):
-        rows = [dict(id=1, start=85.602, command="test"),
-                dict(id=1, end=265.676, code=124, result="partial output")]
-        meta = dict(system=dict(provider="antigravity-cli"), evidence_version=2)
-        with tempfile.TemporaryDirectory() as tmp:
-            args = (meta, Path(tmp), rows, 5, None)
-            safe = checkpoint_evidence(*args, launch=True, create=True)
-            self.assertNotIn("partial output", safe)
-            self.assertEqual(checkpoint_evidence(*args), safe)
-            legacy = prefix(rows, 300, version=2)
-            (Path(tmp) / "evidence.txt").write_text(legacy)
-            self.assertEqual(checkpoint_evidence(*args), legacy)
-            with self.assertRaisesRegex(ValueError, "checkpoint evidence"):
-                checkpoint_evidence(*args, launch=True)
-            meta["evidence_version"] = 3
-            with self.assertRaisesRegex(ValueError, "checkpoint evidence"):
-                checkpoint_evidence(*args)
-            meta.update(evidence_version=EVIDENCE_VERSION, mcp_timeout_seconds=MCP_TIMEOUT_SECONDS)
-            (Path(tmp) / "evidence.txt").unlink()
-            self.assertIn("partial output", checkpoint_evidence(*args, launch=True, create=True))
-
-    def test_replay_version_must_be_known(self):
-        for version in (None, False, True, "2", 2.0, 0, EVIDENCE_VERSION + 1):
-            with self.subTest(version=version), self.assertRaisesRegex(ValueError, "evidence version"):
-                prefix([], 120, version=version)
 
     def test_forecasts_and_builds_use_pinned_client_settings(self):
         flags = {"codex": ("-c", 'model_reasoning_effort="high"'),

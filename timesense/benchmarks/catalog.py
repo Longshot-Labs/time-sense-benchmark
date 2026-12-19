@@ -15,6 +15,26 @@ REVISION = "66f92766bba642462d4bbe5479e83f91f9211862"
 TICKETS = f"{UPSTREAM}/blob/{REVISION}/v2/tasks"
 SUMS_SHA256 = "9d84f8507c89241d42d8b3ef911600a1ec75dbbb32687ce9b45b93318502c0bd"
 
+# Non-HARD-51 upstream V2 tasks verified incompatible with Time Sense's offline UID-1000 environment.
+EXCLUDED = frozenset({
+    # Flipt: fail_to_pass Test_SourceSelfSignedSkipTLS dials live https://self-signed.badssl.com.
+    "flipt-5aef5a14",
+    # NodeBB: run_script.sh unconditionally runs `npm install` under `set -e` (offline + root-owned node_modules).
+    "nodebb-00c70ce7", "nodebb-04998908", "nodebb-4327a09d", "nodebb-6ea3b51f",
+    "nodebb-70b4a0e2", "nodebb-76797371", "nodebb-b1f9ad55", "nodebb-f083cd55",
+    # NodeBB: required pass_to_pass tests in test/plugins.js hit live npm/nbbpm.
+    "nodebb-76c6e302",
+    # OpenLibrary: scripts/partner_batch_imports.py fetches raw.githubusercontent.com schema at import time.
+    "openlibrary-3f7db6bb", "openlibrary-8a9d9d32",
+    # Teleport: broken Alpine 3.20 / musl 1.2.5 image (missing linux/hidraw.h + go-sqlite3 off64_t)
+    # cannot compile 4/6 gold-patched files in lib/client/ and tool/tsh/.
+    "teleport-b8fbb2d1",
+    # Vuls: fail_to_pass tests in scanner/redhatbase_test.go write /etc/*-release (requires root).
+    "vuls-6682232b",
+    # Vuls: run_script.sh runs live `go get` for test-only import github.com/d4l3k/messagediff.
+    "vuls-d18e7a75",
+})
+
 
 def digest(files):
     return sha("".join(f"{value}  {file}\n" for file, value in sorted(files.items())))
@@ -54,12 +74,19 @@ def generate(v2):
             tasks.setdefault(name, {})[file] = checksum
 
     hard = set((v2 / "hard51_ids.txt").read_text().splitlines())
+    seen = set()
     for name, files in sorted(tasks.items()):
         owner, project, commit = re.match(r"instance_(.+)__(.+?)-([0-9a-f]{40})", name).groups()
         task = f"{project.lower()}-{commit[:8]}"
+        seen.add(task)
+        if task in EXCLUDED:
+            continue
         ticket = f"{TICKETS}/{name}/instruction.md"
         yield dict(task=task, repo=f"{owner}/{project}", hard=str(int(name in hard)),
                    instance_id=name, source_sha256=digest(files), ticket=ticket)
+    unknown = set(EXCLUDED) - seen
+    if unknown:
+        raise ValueError(f"Excluded task IDs not in pinned V2 release: {sorted(unknown)}")
 
 
 if __name__ == "__main__":
