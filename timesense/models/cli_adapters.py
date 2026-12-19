@@ -211,6 +211,26 @@ def _session_dirs(ctx):
     return workspace, logs
 
 
+def _agy_session_env(home: Path) -> dict[str, str]:
+    """Use the host CLI's login without loading host rules, settings or history."""
+    env = dict(_clean_host_env(), HOME=str(home))
+    if sys.platform == "darwin":
+        (home / "Library").symlink_to(Path.home() / "Library", target_is_directory=True)
+    elif "DBUS_SESSION_BUS_ADDRESS" in os.environ:
+        env["DBUS_SESSION_BUS_ADDRESS"] = os.environ["DBUS_SESSION_BUS_ADDRESS"]
+    if sys.platform == "linux" and (os.getenv("SSH_CLIENT") or os.getenv("SSH_CONNECTION")):
+        # agy selects file-backed sign-in over SSH. Keep the signal without forwarding addresses.
+        folder = Path(".gemini/antigravity-cli")
+        names = ("antigravity-oauth-token-unified", "antigravity-oauth-token-unified-session")
+        files = [Path.home() / folder / name for name in names]
+        if all(f.is_file() and not f.is_symlink() for f in files):
+            env["SSH_CLIENT"] = "1"
+            (home / folder).mkdir(mode=0o700, parents=True)
+            for source in files:
+                (home / folder / source.name).symlink_to(source)
+    return env
+
+
 def run_antigravity(ctx: dict[str, Any]) -> dict[str, Any]:
     agy_bin = resolve_binary("agy")
     model = ctx["model"]
@@ -219,12 +239,7 @@ def run_antigravity(ctx: dict[str, Any]) -> dict[str, Any]:
     home, ws = root / "home", root / "workspace"
     home.mkdir(mode=0o700, parents=True)
     ws.mkdir()
-    # Preserve native sign-in without importing the user's .gemini settings or rules.
-    env = dict(_clean_host_env(), HOME=str(home))
-    if sys.platform == "darwin":
-        (home / "Library").symlink_to(Path.home() / "Library", target_is_directory=True)
-    elif "DBUS_SESSION_BUS_ADDRESS" in os.environ:
-        env["DBUS_SESSION_BUS_ADDRESS"] = os.environ["DBUS_SESSION_BUS_ADDRESS"]
+    env = _agy_session_env(home)
     brain = home / ".gemini/antigravity-cli/brain"
 
     subprocess.run(["git", "init", "-q", "--template="], cwd=ws, env=env, check=True)
