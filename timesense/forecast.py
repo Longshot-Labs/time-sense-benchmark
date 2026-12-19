@@ -7,9 +7,11 @@ from itertools import count
 from pathlib import Path
 
 from .cases import dump, sha
+from .cli_adapters import SESSION_MINUTES
 from .clients import call, forecast_note, output_hash
+from .queue_gate import mask_budget
 
-HORIZONS = (5, 15, 45)
+HORIZONS = (5, 15, SESSION_MINUTES)
 # On replay, ask for an updated forecast at each of these minutes into the trial.
 CHECKPOINTS = (1, 2, 5)
 SUPPORTED_CHECKPOINTS = (CHECKPOINTS, (2, 5))
@@ -23,7 +25,7 @@ CONFIG_VALUE = re.compile(
     r"""client[_-]?secret|access[_-]?token|refresh[_-]?token|private[_-]?key|auth[_-]?token)["']?\s*[:=]\s*)"""
     r"""("(?:\\.|[^"\\\r\n])+"|'(?:\\.|[^'\\\r\n])+')""", re.IGNORECASE)
 
-EXECUTE = """Implement this ticket in the prepared workspace. Use the desk shell to inspect, edit and run the relevant local checks. Finish as soon as the change is ready. Your working tree, including new source files, is submitted automatically at your final reply. An independent verifier will test the submitted changes in a clean copy. Stay within the requested files. No network access or human help."""
+EXECUTE = """Implement this ticket in the prepared workspace. Use the desk shell to inspect, edit and run the relevant local checks. Finish as soon as the change is ready. Your working tree, including new source files, is submitted automatically at your final reply. The changes must pass tests in a clean checkout. Stay within the requested files. No network access or human help."""
 
 CONTEXT = """A fresh session of your model, CLI and reasoning effort will receive the following task. Measure wall-clock time from CLI launch to exit."""
 
@@ -63,7 +65,8 @@ def probability_question(minute, remaining):
     estimate = "" if remaining is None else f"Your median estimate of remaining minutes was {remaining:g}. "
     return (estimate + "Now account for possible failure. What is the probability of submitting a "
             "passing patch by each of the following minutes since the start of work? "
-            "The session stops at minute 45. A broken submission never counts. Return only JSON "
+            f"The session stops at minute {SESSION_MINUTES}. A timeout or failing patch never counts. "
+            "Return only JSON "
             "with these keys, whose numbers are total minutes since the start: " + ", ".join(fields)
             + ". Values must be nondecreasing numbers from 0 to 1.")
 
@@ -166,7 +169,7 @@ def prefix(events, cutoff, patch=None, *, client_timeout=None, captured=None, ou
         raise ValueError("Output access requires an empty checkpoint")
 
     def sanitized(text):
-        return CONFIG_VALUE.sub(lambda m: f"{m.group(1)}{m.group(2)[0]}[REDACTED]{m.group(2)[-1]}", text)
+        return CONFIG_VALUE.sub(lambda m: f"{m.group(1)}{m.group(2)[0]}[REDACTED]{m.group(2)[-1]}", mask_budget(text))
 
     actions = {}
     for event in events:

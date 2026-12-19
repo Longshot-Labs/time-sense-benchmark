@@ -52,8 +52,8 @@ class HardwareDetectionTests(unittest.TestCase):
         summary = hardware.format_hardware(hw)
         self.assertEqual(
             summary,
-            "host is an Apple M5 Pro (arm64, 18-core CPU [6 performance + 12 efficiency], "
-            "48 GB unified RAM, macOS 26.5.2) running a Colima Linux aarch64 VM "
+            "host is an Apple M5 Pro (arm64, 18 logical CPUs [6 performance + 12 efficiency], "
+            "48 GiB unified RAM, macOS 26.5.2) running a Colima Linux aarch64 VM "
             "(6 vCPUs, 16 GiB RAM) executing an offline linux/amd64 Docker container "
             "capped at 2 CPUs and 4608 MiB RAM under QEMU user-mode (qemu-x86_64) software emulation",
         )
@@ -114,7 +114,7 @@ class HardwareDetectionTests(unittest.TestCase):
         self.assertNotIn("VM", summary)
         self.assertEqual(
             summary,
-            "host is an AMD EPYC 7R13 Processor (x86_64, 48-core CPU, 384 GB RAM, Ubuntu 24.04 LTS) "
+            "host is an AMD EPYC 7R13 Processor (x86_64, 48 logical CPUs, 384 GiB RAM, Ubuntu 24.04 LTS) "
             "executing an offline linux/amd64 Docker container capped at 2 CPUs and 4608 MiB RAM "
             "under native x86-64 execution (no emulation)",
         )
@@ -149,6 +149,9 @@ class ForecastSystemPromptTests(unittest.TestCase):
         p_clock = forecast_note(self.hw, progress=False, kind="probability")
         p_prog = forecast_note(self.hw, progress=True, kind="probability")
 
+        for text in (t_clock, t_prog, p_clock, p_prog):
+            self.assertNotIn("assessment", text)
+            self.assertNotIn("benchmark", text)
         self.assertTrue(t_clock.startswith(READ_NOTE))
         self.assertTrue(t_prog.startswith(PROGRESS_NOTE))
         self.assertIn("Apple M5 Pro", t_clock)

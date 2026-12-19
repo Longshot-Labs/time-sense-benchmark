@@ -85,7 +85,7 @@ def trial_key(meta):
     return sha(json.dumps(sealed, sort_keys=True))
 
 
-def fingerprint(case, agent, repeat, queue_seconds=None):
+def fingerprint(case, agent, repeat, queue_seconds=None, *, worker_id=None):
     config = dict(task=case.name, project=case.project.name, agent=agent, repeat=repeat,
                   system=identity(agent), image=sandbox.image_id(case), grader=case.grader_digest,
                   harbor_version=sandbox.harbor.__version__,
@@ -99,6 +99,10 @@ def fingerprint(case, agent, repeat, queue_seconds=None):
                   clients_sha256=sha((TOOLS / "clients.py").read_bytes()),
                   history_sha256=sha((TOOLS / "history.py").read_bytes()),
                   notes_sha256=sha(BUILD_NOTE + READ_NOTE + PROGRESS_NOTE))
+    if worker_id is not None:
+        if type(worker_id) is not int or worker_id < 1:
+            raise ValueError("Expected a positive worker ID")
+        config["worker_id"] = worker_id
     if queue_seconds is not None:
         if type(queue_seconds) is not int or not 0 <= queue_seconds <= 100:
             raise ValueError("Runner queue must be between 0 and 100 seconds")
@@ -174,6 +178,12 @@ def submission_clock(receipt, cap):
 def execute(prompt, agent, cid, base, directory):
     stop = threading.Event()
     worker = None
+    frozen = None
+
+    def deadline():
+        nonlocal frozen
+        stop.set()
+        frozen = sandbox.deadline_patch(cid, base)
 
     def start(tick):
         nonlocal worker
@@ -181,7 +191,8 @@ def execute(prompt, agent, cid, base, directory):
         worker.start()
 
     try:
-        receipt, _ = call(agent, prompt, directory / "build", seconds=CAP, cid=cid, on_start=start)
+        receipt, _ = call(agent, prompt, directory / "build", seconds=CAP, cid=cid,
+                          on_start=start, on_deadline=deadline)
     finally:
         stop.set()
         if worker is not None and worker.ident is not None:
@@ -192,11 +203,11 @@ def execute(prompt, agent, cid, base, directory):
     if status == "completed" and receipt["observed_model"] != receipt["requested_model"]:
         raise Unavailable("Execution model changed")
     status, seconds = submission_clock(receipt, CAP)
-    patch = b"" if status == "timeout" else sandbox.capture(cid, base)
+    patch = frozen if status == "timeout" else sandbox.capture(cid, base)
+    if patch is None:
+        raise Unavailable("Missing deadline snapshot")
     (directory / "submission.patch").write_bytes(patch)
     dump(directory / "submission.json", dict(status=status, seconds=seconds, sha256=sha(patch), receipt=receipt))
-    if status == "timeout":
-        raise sandbox.BuildTimeout("Execution timed out")
     return patch
 
 
@@ -213,7 +224,7 @@ def build(case, meta, directory):
                                    image=meta["image"], collect=False, allow_ungraded=True,
                                    directory=str(directory))
     submitted = read(directory / "submission.json")
-    if submitted["status"] != "timeout" and sha(patch) != submitted["sha256"]:
+    if sha(patch) != submitted["sha256"]:
         raise ValueError("Collected Harbor artifact differs from sealed submission")
     if verdict is not None:
         dump(directory / "verdict.json", verdict)
@@ -227,10 +238,7 @@ def grade(case, meta, directory):
     submitted = read(directory / "submission.json")
     if sha(patch) != submitted["sha256"] or case.grader_digest != meta["grader"]:
         raise ValueError("Submission or grading code changed")
-    if submitted["status"] == "timeout":
-        verdict = dict(passed=False, failed_at="timeout", stages={}, patch_sha256=submitted["sha256"])
-    else:
-        verdict = sandbox.verify(case, patch, meta["image"])
+    verdict = sandbox.verify(case, patch, meta["image"])
     if verdict.get("patch_sha256") != submitted["sha256"]:
         raise ValueError("Verdict and patch differ")
     dump(directory / "verdict.json", verdict)
@@ -274,9 +282,9 @@ def replays(case, meta, directory):
 
 
 def run(case, agent: str, repeat: int, root: Path, *, defer=False,
-        queue_seconds=None, expected_key=None):
+        queue_seconds=None, expected_key=None, worker_id=None):
     """Run or resume a trial, preserving failed attempts and completed submissions."""
-    meta = fingerprint(case, agent, repeat, queue_seconds)
+    meta = fingerprint(case, agent, repeat, queue_seconds, worker_id=worker_id)
     if expected_key is not None and expected_key != meta["key"]:
         raise ValueError(f"Trial configuration changed for {case.name} {agent}")
     stem = f"{case.name}-{agent}-{repeat}-{meta['key'][:10]}"

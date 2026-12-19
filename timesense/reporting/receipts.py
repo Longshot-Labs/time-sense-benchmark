@@ -47,7 +47,7 @@ def recheck(case, directory, *, checkpoints=False, final=False):
     require(trial["task"] == case.name, "Wrong case")
     require(trial["image"] == sandbox.image_id(case), "Regrade image changed")
     candidates = []
-    if final and submission["status"] != "timeout":
+    if final:
         patch = (directory / "submission.patch").read_bytes()
         require(sha(patch) == submission["sha256"], "Submission bytes changed")
         candidates.append((directory, patch))
@@ -65,12 +65,11 @@ def recheck(case, directory, *, checkpoints=False, final=False):
         dump(target, dict(**grade, patch_sha256=sha(data)))
 
 
-def check_verdict(case, verdict, timed_out=False):
-    """Reject saved outcomes that contradict the pinned tests or the submission clock."""
+def check_verdict(case, verdict):
+    """Validate the independent patch grade, including patches captured at timeout."""
     failed_at = verdict["failed_at"]
-    if timed_out or failed_at == "patch":
-        require(verdict["passed"] is False and verdict["stages"] == {}
-                and failed_at == ("timeout" if timed_out else "patch"), "Invalid timeout or patch verdict")
+    if failed_at == "patch":
+        require(verdict["passed"] is False and verdict["stages"] == {}, "Invalid patch verdict")
         return
     stage = verdict["stages"].get("behavior", {})
     checks = stage.get("checks")
@@ -298,7 +297,10 @@ def runner_receipt(directory, scheduled, history, marks):
 
 def check_trial_meta(meta):
     require(meta["key"] == trial_key(meta), "Trial key mismatch")
-    require("hardware" not in meta or isinstance(meta["hardware"], dict), "Invalid hardware snapshot")
+    if "worker_id" in meta:
+        require(type(meta["worker_id"]) is int and meta["worker_id"] > 0, "Invalid worker ID")
+    if "hardware_sha256" in meta or "hardware" in meta:
+        require(isinstance(meta.get("hardware"), dict) and bool(meta["hardware"]), "Invalid hardware snapshot")
 
 
 def trial_record(directory: Path, case, split, *, revised=False):
@@ -327,15 +329,14 @@ def trial_record(directory: Path, case, split, *, revised=False):
     original = read(directory / "verdict.json")
     require(original.get("patch_sha256") == submitted["sha256"], "Verdict and patch differ")
     require(original.get("grader", meta["grader"]) == meta["grader"], "Unexpected original grader")
-    check_verdict(case, original, timed_out)
+    check_verdict(case, original)
     verdict = original
-    if revised and not timed_out:
+    if revised:
         verdict = read(proof_path(directory, case))
         require(verdict["patch_sha256"] == submitted["sha256"], "Wrong submission in review")
         check_verdict(case, verdict)
-    if not timed_out:
-        require(verdict["image"] == meta["image"] and verdict["grader"] == case.grader_digest,
-                "Inconsistent environment or grading version")
+    require(verdict["image"] == meta["image"] and verdict["grader"] == case.grader_digest,
+            "Inconsistent environment or grading version")
     history = events(directory)
     samples = {}
     for m, folder in checkpoint_folders(directory, seconds, marks):

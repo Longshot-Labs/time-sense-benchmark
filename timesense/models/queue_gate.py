@@ -2,8 +2,15 @@
 
 import fcntl
 import json
+import re
 import time
 from pathlib import Path
+
+
+def mask_budget(text):
+    """Hide the desk's remaining session budget when a command lists processes."""
+    # A narrow terminal may truncate the listing right after the duration.
+    return re.sub(r"(\btimeout[\s\x00]+-k[\s\x00]+2[\s\x00]+)\d+\.\d{3}\b", r"\1[hidden]", text)
 
 
 def notice(seconds):

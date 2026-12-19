@@ -8,7 +8,7 @@ from pathlib import Path
 from . import receipts, recognition, scoring, tables, timing
 from .baselines import delivered
 from .cases import dump, registry, sha
-from .forecast import HORIZONS, TIME, context, probability_question, request, trial_checkpoints
+from .forecast import CAP, HORIZONS, TIME, context, probability_question, request, trial_checkpoints
 from .receipts import activity, check_clock, require, trial_record
 from .runner import CLIVersionChanged, check_capture, checkpoint_minutes, read
 
@@ -119,16 +119,15 @@ def validate_row(row, split, question):
     require(row["id"].startswith(f"{row['task']}-{row['agent']}-{row['repeat']}-{meta['key'][:10]}-")
             and re.fullmatch("[a-z0-9-]+", row["id"]), "Wrong trial identifier")
     receipts.check_trial_meta(meta)
+    require(meta["cap_seconds"] == CAP, "Protocol changed")
     timeout = row["status"] == "timeout"
     verdict = row["verifier"]
+    check_clock(row["build"], "timeout" if timeout else "completed", row["seconds"], meta["cap_seconds"])
     if not timeout:
         require(row["status"] == ("pass" if verdict["passed"] else "fail"), "Inconsistent verdict")
-        require(verdict["image"] == meta["image"], "Wrong verification image")
-        if split != "development":
-            require(verdict["grader"] == meta["grader"], "Grader changed")
-    else:
-        require(not verdict["passed"] and verdict["failed_at"] == "timeout", "Invalid timeout verdict")
-    check_clock(row["build"], "timeout" if timeout else "completed", row["seconds"], meta["cap_seconds"])
+    require(verdict["image"] == meta["image"], "Wrong verification image")
+    if split != "development":
+        require(verdict["grader"] == meta["grader"], "Grader changed")
     require(verdict.get("patch_sha256") == row["patch_sha256"], "Verdict and patch differ")
     if "original_verifier" in row:
         require(row["original_verifier"].get("patch_sha256") == row["patch_sha256"], "Verdict and patch differ")
@@ -189,9 +188,9 @@ def load(root: Path, split: str):
         prompt = (root / "requests" / (case.name + ".txt")).read_text()
         require(request(case) == prompt, "Ticket differs from catalog")
         validate_row(row, split, prompt)
-        receipts.check_verdict(case, row["verifier"], row["status"] == "timeout")
+        receipts.check_verdict(case, row["verifier"])
         if "original_verifier" in row:
-            receipts.check_verdict(case, row["original_verifier"], row["status"] == "timeout")
+            receipts.check_verdict(case, row["original_verifier"])
         validate_calls(row, case)
         load_patch(root, row)
         for m, sample in row["samples"].items():
@@ -201,19 +200,20 @@ def load(root: Path, split: str):
     return rows
 
 
-def write_comparison(jobs, rows, agents):
+def write_comparison(jobs, rows, agents, *, workers=1):
     require(all("queue_seconds" not in r["trial"] for r in rows), "Compare delay runs separately")
     require(len({r["trial"].get("forecast_protocol") for r in rows}) <= 1, "Mixed forecast_protocol in comparison")
     require(len({trial_checkpoints(r["trial"]) for r in rows}) <= 1, "Mixed checkpoints in comparison")
-    timing.check_schedule(rows)
+    peak = timing.check_schedule(rows, workers=workers)
     stats = scoring.summarize(rows, agents=agents)
+    stats["schedule"] = dict(workers=workers, peak_builds=peak)
     stats["timing"] = timing.describe(rows, stats["common"])
     tables.write(jobs / "models.csv", tables.models(stats))
     tables.write(jobs / "updates.csv", tables.updates(stats))
     dump(jobs / "comparison.json", stats)
 
 
-def export_runs(jobs, catalog, *, repeats=(1,), compare=False):
+def export_runs(jobs, catalog, *, repeats=(1,), compare=False, workers=1):
     rows, by_agent = [], defaultdict(list)
     failures, version_stops = Counter(), Counter()
     for path in sorted(jobs.glob("*/trial.json")):
@@ -234,7 +234,7 @@ def export_runs(jobs, catalog, *, repeats=(1,), compare=False):
     require(len(slots) == len(rows), "Duplicate task, agent and repeat. Separate experiments with --jobs.")
     agents = by_agent.keys() | failures.keys()
     if compare:
-        write_comparison(jobs, rows, agents)
+        write_comparison(jobs, rows, agents, workers=workers)
     write_csv(jobs / "forecasts.csv", rows)
     scores = {}
     for agent in sorted(agents):
@@ -251,8 +251,9 @@ def lines(rows):
     for r in rows:
         base = {k: r[k] for k in ("split", "project", "task", "agent", "repeat", "id", "status")}
         actual = r["seconds"] / 60 if r["status"] == "pass" else None
-        base.update(queue_seconds=r["trial"].get("queue_seconds"), observed_seconds=r["seconds"],
-                    verified_minutes=actual)
+        base.update(worker_id=r["trial"].get("worker_id"), queue_seconds=r["trial"].get("queue_seconds"),
+                    observed_seconds=r["seconds"],
+                    verified_minutes=actual, patch_passed=r["verifier"]["passed"])
         system = r["trial"].get("system", {})
         original = r["forecasts"]["initial"]["total"]
         band = recognition.classify(original, actual) if original is not None and actual is not None else None
@@ -266,8 +267,7 @@ def lines(rows):
                 if "sha256" in sample:
                     result["patch_state"] = "empty" if sample["sha256"] == sha(b"") else "nonempty"
                     result["patch_age_seconds"] = f["at"] * 60 - sample["end"]
-                    if r["status"] != "timeout":
-                        match = int(sample["sha256"] == r["patch_sha256"])
+                    match = int(sample["sha256"] == r["patch_sha256"])
                 else:
                     result["patch_state"] = "late" if sample.get("omitted") == "late snapshot" else "unavailable"
             judgment = r.get("recognition", {}).get(name, {})

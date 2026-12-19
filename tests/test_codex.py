@@ -47,7 +47,7 @@ class CodexTests(unittest.TestCase):
                 stream.append(json.dumps(dict(type="turn.completed", usage=dict(input_tokens=10))))
             events.write_text("\n".join(stream))
             stderr.write_text("")
-            return (-9, 2700.01, True) if timed_out else (0, 1, False)
+            return (-9, 3000.01, True) if timed_out else (0, 1, False)
 
         with (tempfile.TemporaryDirectory() as tmp,
               patch("timesense.cli_adapters.resolve_binary", return_value="codex"),

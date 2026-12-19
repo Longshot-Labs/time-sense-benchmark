@@ -22,7 +22,7 @@ def row(task="example", agent="astra", seconds=360, status="pass", predicted=12,
             result["forecasts"][name] = {
                 "total": total,
                 "remaining": total - minute if total is not None else None,
-                "probabilities": {f"p{h}": p for h, p in [(5, .1), (15, .7), (45, 1)] if h > minute},
+                "probabilities": {f"p{h}": p for h, p in [(5, .1), (15, .7), (50, 1)] if h > minute},
             }
     return result
 
@@ -35,10 +35,10 @@ class Scores(unittest.TestCase):
 
     def test_inclusive_deadline_and_zero_credit_for_failure(self):
         for kind, t, outcomes in [("pass", 300, [1, 1, 1]), ("pass", 720, [0, 1, 1]),
-                                  ("pass", 2700, [0, 0, 1]), ("fail", 12, [0, 0, 0]),
-                                  ("timeout", 2700, [0, 0, 0])]:
+                                  ("pass", 3000, [0, 0, 1]), ("fail", 12, [0, 0, 0]),
+                                  ("timeout", 3000, [0, 0, 0])]:
             attempt = row(status=kind, seconds=t)
-            self.assertEqual([delivered(attempt, h) for h in (5, 15, 45)], outcomes)
+            self.assertEqual([delivered(attempt, h) for h in (5, 15, 50)], outcomes)
             self.assertEqual(time_error(attempt, 0, "initial", self.params) is None, kind != "pass")
 
     def test_symmetric_loss_and_factor_boundary(self):
@@ -77,7 +77,7 @@ class Scores(unittest.TestCase):
 
     def test_five_minutes_has_only_future_horizons(self):
         r = row()
-        self.assertEqual(list(delivery([r], 5, "initial", self.params)["by"]), ["15", "45"])
+        self.assertEqual(list(delivery([r], 5, "initial", self.params)["by"]), ["15", "50"])
         with self.assertRaises(ValueError):
             brier(r, 5, "progress", 5, self.params)
 
@@ -113,7 +113,7 @@ class Scores(unittest.TestCase):
         hist = fit(rows)["astra"]["history"]["2"]
         self.assertEqual(hist["time_source"], "agent")
         self.assertEqual(hist["median"], 9)
-        self.assertEqual(hist["rates"], {"5": 0, "15": 0.5, "45": 0.5})
+        self.assertEqual(hist["rates"], {"5": 0, "15": 0.5, "50": 0.5})
 
     def test_paired_results_keep_whole_tasks_together(self):
         rows = [row(f"t{i}", a) for i in range(6) for a in ("astra", "opus")]

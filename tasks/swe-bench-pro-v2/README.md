@@ -42,17 +42,17 @@ uv run --locked python -m timesense run openlibrary-00bec1e7 astra
 uv run --locked python -m timesense export
 ```
 
-The clock runs from CLI launch to exit, including startup and shutdown. Image and workspace preparation, forecasts and external grading are excluded. Shell commands share the 45-minute session deadline. Runs still active at minutes 1, 2 and 5 get clock-only and progress replays after submission. Earlier saved runs retain their recorded `(2, 5)` checkpoints. Progress includes only results returned by the cutoff. Replays of older AGY trials still withhold output at the original 180-second client deadline.
+The clock runs from CLI launch to exit, including startup and shutdown. Image and workspace preparation, forecasts and external grading are excluded. Shell commands share the 50-minute session deadline. Runs still active at minutes 1, 2 and 5 get clock-only and progress replays after submission. Progress includes only evidence available by each cutoff. Use the original checkout to export trials collected under a different deadline or prompt.
 
 Export checks the receipts and writes `forecasts.csv` and `summary.json` under `jobs/swe-bench-pro-v2/runs/`. Use the same `--jobs DIR` on run and export to isolate a cohort. The summary scores each client’s initial forecasts on its own attempts.
 
-Time and probability forecasts may include commentary around a single JSON object. Older trials retain their original parsing rules.
+Time and probability forecasts may include commentary around a single JSON object.
 
 - **Time error** uses passing submissions with a valid estimate. The object must contain only a positive, finite `minutes` number. If an attempt fails or times out, its elapsed seconds remain available and its verified time is blank.
-- **Delivery** uses all scored attempts. A failed submission misses all three deadlines at 5, 15 and 45 minutes. Missing probability forecasts receive the standard 0.5 fallback.
+- **Delivery** uses all scored attempts. A failed submission misses all three deadlines at 5, 15 and 50 minutes. Missing probability forecasts receive the standard 0.5 fallback.
 
 ## Protocol differences
 
-This uses [Time Sense’s Docker runner](../../timesense/sandbox.py) with 2 CPUs, 4608 MiB, a 2 MiB patch limit and a 45-minute cutoff. A timeout counts as a failed delivery. Scale’s [locked protocol](https://github.com/scaleapi/SWE-bench_Pro-os/blob/66f92766bba642462d4bbe5479e83f91f9211862/v2/README.md#the-locked-protocol) allows 50 minutes and grades partial work. Compare these timings separately from leaderboard scores.
+Each [sandbox](../../timesense/sandbox.py) has 2 CPUs, 4608 MiB of memory and a 2 MiB patch limit. Like Scale’s [locked protocol](https://github.com/scaleapi/SWE-bench_Pro-os/blob/66f92766bba642462d4bbe5479e83f91f9211862/v2/README.md#the-locked-protocol), we grade the patch present at 50 minutes. Time Sense also records whether the agent submitted on time. A timeout can have a passing patch and still miss the delivery deadline.
 
 Both execution and verification are offline here. Known offline-incompatible upstream tasks are omitted in [catalog.py](../../timesense/benchmarks/catalog.py) (while `timesense fetch` still verifies all 642 upstream `SHA256SUMS` checksums). Other upstream verifiers may still fetch dependencies or need more than the runner’s 1,100-second verification limit; a failed control blocks that case before model use. Record any additional blocked IDs when reporting coverage.

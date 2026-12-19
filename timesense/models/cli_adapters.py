@@ -23,7 +23,8 @@ CODEX_DISABLE_FEATURES = (
     "code_mode", "hooks",
 )
 
-MCP_TIMEOUT_SECONDS = 45 * 60 + 30  # The session deadline must fire before the client times out.
+SESSION_MINUTES = 50
+MCP_TIMEOUT_SECONDS = SESSION_MINUTES * 60 + 30
 TOKEN_FIELDS = ("input_tokens", "output_tokens", "cached_input_tokens")
 AGY_PLUGIN_NAME = "timesense"
 AGY_BOOKKEEPING_TOOLS = frozenset({"update_focus", "update_steps"})
@@ -77,7 +78,10 @@ def _launch(ctx, command, env, events_path, stderr_path):
             except ProcessLookupError:
                 pass
             proc.communicate()
-        return proc.returncode, time.monotonic() - started, timed_out
+        elapsed = time.monotonic() - started
+        if (timed_out or elapsed > ctx["timeout"]) and ctx.get("on_deadline"):
+            ctx["on_deadline"]()
+        return proc.returncode, elapsed, timed_out
 
 
 def _receipt(provider, model, version, *, status, rc, elapsed, calls, usage, error, observed=None, **evidence):

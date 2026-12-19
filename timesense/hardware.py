@@ -223,13 +223,13 @@ def format_hardware(hw):
     if hw.get("host_arch"):
         host_details.append(hw["host_arch"])
     if hw.get("host_cpus"):
-        cpu_str = f"{hw['host_cpus']}-core CPU"
+        cpu_str = f"{hw['host_cpus']} logical CPUs"
         if hw.get("host_perf_cpus") and hw.get("host_eff_cpus"):
             cpu_str += f" [{hw['host_perf_cpus']} performance + {hw['host_eff_cpus']} efficiency]"
         host_details.append(cpu_str)
     if hw.get("host_memory_gib"):
         mem_kind = "unified RAM" if str(cpu).startswith("Apple ") else "RAM"
-        host_details.append(f"{hw['host_memory_gib']} GB {mem_kind}")
+        host_details.append(f"{hw['host_memory_gib']} GiB {mem_kind}")
     if hw.get("host_os"):
         host_details.append(hw["host_os"])
 

@@ -30,18 +30,28 @@ def peak_concurrency(calls):
 
 
 def check_schedule(rows, *, workers=1):
-    """Allow one build per worker and one call at a time per system."""
+    """Audit each identified machine. Without worker IDs, keep the one-call-per-model rule."""
+    require(type(workers) is int and workers > 0, "Expected a positive worker count")
     rows = list(rows)
-    systems = defaultdict(list)
+    tagged = any("worker_id" in r.get("trial", {}) for r in rows)
+    intervals = defaultdict(list)
     for row in rows:
+        lane = row["agent"]
+        if tagged:
+            lane = row.get("trial", {}).get("worker_id")
+            require(type(lane) is int and lane > 0, "Every trial needs a positive worker ID")
         for call in trial_calls(row):
-            systems[row["agent"]].append((call["started"], call["ended"]))
-    for system, series in systems.items():
+            intervals[lane].append((call["started"], call["ended"]))
+    if tagged:
+        require(len(intervals) <= workers, "More worker IDs than declared workers")
+    for lane, series in intervals.items():
         until = ""
         for start, end in sorted(series):
-            require(until <= start <= end, f"Overlapping calls for {system}")
+            require(until <= start <= end, f"Overlapping calls for {lane}")
             until = end
-    require(peak_concurrency(r["build"] for r in rows) <= workers, "Exceeded simultaneous build limit")
+    peak = peak_concurrency(r["build"] for r in rows)
+    require(peak <= workers, "Exceeded simultaneous build limit")
+    return peak
 
 
 def shell_seconds(row, *, since=0):

@@ -3,6 +3,7 @@
 import csv
 import fcntl
 import json
+import re
 import tempfile
 import unittest
 from contextlib import nullcontext
@@ -78,6 +79,8 @@ class RoundTrip(unittest.TestCase):
             self.assertEqual(len(self.calls), 3)
             self.assertEqual(kwargs["seconds"], CAP)
             seconds, status, answer = self.elapsed, self.terminal, "I finished."
+            if status == "timeout" or seconds > CAP:
+                kwargs["on_deadline"]()
             events = [dict(id=0, start=1, command="cat config.json"),
                       dict(id=0, end=2, code=0, result='Exit 0\n{"secret": "fixture value", "port": 4567}'),
                       dict(id=1, start=3, command="check ./package"),
@@ -97,7 +100,7 @@ class RoundTrip(unittest.TestCase):
             answer = ("Here is my answer. " + json.dumps({"minutes": self.minutes}) if self.valid
                       else 'Either {"minutes": 12} or {"minutes": 15}')
         else:
-            answer = "My forecast. " + json.dumps({k: .4 for k in ("p5", "p15", "p45") if k in prompt})
+            answer = "My forecast. " + json.dumps({k: .4 for k in re.findall(r"\bp(?:5|15|50)\b", prompt)})
         note = kwargs.get("note") or (BUILD_NOTE if kwargs.get("cid") else READ_NOTE)
         info = dict(requested_model="test", observed_model="test", status=status, usage={},
                     elapsed_seconds=seconds, started=start.isoformat(),
@@ -130,16 +133,14 @@ class RoundTrip(unittest.TestCase):
         def fake_trial(case, root, agent, *, image=None, allow_ungraded=False, directory=None, **kwargs):
             target = Path(directory)
             dump(target / "sandbox.json", self.proof | dict(hardware_snapshot_sha256=output_hash(self.hardware)))
-            try:
-                captured = runner.execute(request(case), "astra", "one", self.proof["base"], target)
-            except sandbox.BuildTimeout:
-                return b"", dict(passed=False, failed_at="timeout", stages={}, patch_sha256=sha(b""))
+            captured = runner.execute(request(case), "astra", "one", self.proof["base"], target)
             graded.append(agent)
             return captured, verdict
 
         with (patch("builtins.print"), patch("timesense.runner.identity", return_value=self.system),
               patch("timesense.sandbox.image_id", return_value="pinned"),
               patch("timesense.sandbox.capture", return_value=patch_bytes) as capture,
+              patch("timesense.sandbox.deadline_patch", return_value=patch_bytes) as freeze,
               patch("timesense.sandbox.trial", side_effect=fake_trial) as trial_call,
               patch("timesense.forecast.call", side_effect=self.call),
               patch("timesense.runner.call", side_effect=self.call)):
@@ -153,14 +154,15 @@ class RoundTrip(unittest.TestCase):
             self.assertEqual(run(self.case, "astra", 1, jobs), trial)
             self.detect.assert_called_once_with()
             self.assertEqual(trial_call.call_count, 1)
-            self.assertEqual(len(graded), int(self.terminal == "completed" and self.elapsed <= CAP))
-            self.assertEqual(capture.call_count, len(graded))
+            self.assertEqual(len(graded), 1)
+            self.assertEqual(freeze.call_count, int(self.terminal == "timeout" or self.elapsed > CAP))
+            self.assertEqual(capture.call_count + freeze.call_count, 1)
         seconds = CAP if self.terminal == "timeout" else min(CAP, self.elapsed)
         active = [m for m in self.checkpoints if seconds > 60 * m]
         self.assertEqual(len(self.calls), 3 + 4 * len(active))
-        self.assertNotIn("p45", self.calls[0])
-        self.assertIn("p45", self.calls[1])
-        self.assertNotIn("p45", self.calls[2])
+        self.assertNotIn("p50", self.calls[0])
+        self.assertIn("p50", self.calls[1])
+        self.assertNotIn("p50", self.calls[2])
         if 1 in active:
             self.assertNotIn("TESTS PASSED", (trial / "m1/evidence.txt").read_text())
         if 2 in active:
@@ -210,6 +212,52 @@ class RoundTrip(unittest.TestCase):
         self.assertEqual([(r["minute"], r["control"], r["remaining_pairs"]) for r in updates],
                          [("1", "clock", "1"), ("2", "clock", "1"), ("5", "clock", "1")])
         self.assertNotIn("TESTS PASSED", json.dumps(report))
+
+    def test_worker_id_binds_resume_without_changing_ticket(self):
+        with (patch("timesense.runner.identity", return_value=self.system),
+              patch("timesense.sandbox.image_id", return_value="pinned")):
+            a = runner.fingerprint(self.case, "neon", 1, worker_id=1)
+            b = runner.fingerprint(self.case, "neon", 1, worker_id=2)
+            self.assertNotEqual(a["key"], b["key"])
+            self.assertEqual(a["request_sha256"], b["request_sha256"])
+            with self.assertRaisesRegex(ValueError, "configuration changed"):
+                runner.run(self.case, "neon", 1, self.root, worker_id=2, expected_key=a["key"])
+            with self.assertRaisesRegex(ValueError, "positive worker ID"):
+                runner.fingerprint(self.case, "neon", 1, worker_id=0)
+
+    def test_worker_id_is_sealed_and_distinct_from_the_model(self):
+        trial, row = self.roundtrip()
+        jobs, cases = trial.parent, {self.case.name: self.case}
+        for repeat, worker in [(1, 1), (2, 2)]:
+            meta = dict(row["trial"], repeat=repeat, worker_id=worker)
+            meta["key"] = runner.trial_key(meta)
+            target = jobs / f"example-astra-{repeat}-{meta['key'][:10]}-001"
+            if repeat == 1:
+                trial = trial.rename(target)
+            else:
+                copytree(trial, target)
+            dump(target / "trial.json", meta)
+        export_runs(jobs, cases, repeats=(1, 2), compare=True, workers=2)
+        with (jobs / "forecasts.csv").open() as stream:
+            self.assertEqual({r["worker_id"] for r in csv.DictReader(stream)}, {"1", "2"})
+        dump(target / "trial.json", dict(meta, worker_id=1))
+        with self.assertRaisesRegex(ValueError, "Trial key mismatch"):
+            export_runs(jobs, cases, repeats=(1, 2), compare=True, workers=2)
+
+    def test_compare_with_one_worker_per_model(self):
+        trial, _ = self.roundtrip()
+        jobs, cases = trial.parent, {self.case.name: self.case}
+        for agent in ("sol", "opus", "neon"):
+            meta = dict(runner.read(trial / "trial.json"), agent=agent)
+            meta["key"] = runner.trial_key(meta)
+            other = copytree(trial, jobs / f"example-{agent}-1-{meta['key'][:10]}-001")
+            dump(other / "trial.json", meta)
+        for workers in (1, 3):
+            with self.assertRaisesRegex(ValueError, "simultaneous"):
+                export_runs(jobs, cases, compare=True, workers=workers)
+        export_runs(jobs, cases, compare=True, workers=4)
+        report = runner.read(jobs / "comparison.json")
+        self.assertEqual(report["schedule"], {"workers": 4, "peak_builds": 4})
 
     def test_local_export_counts_only_post_cutoff_parts_of_shell_commands(self):
         trial, _ = self.roundtrip()
@@ -304,10 +352,10 @@ class RoundTrip(unittest.TestCase):
         self.assertIn("Your median estimate of remaining minutes was 12.", self.calls[1])
         self.assertEqual(row["seconds"], 312)
         self.assertEqual(row["forecasts"]["clock1"]["total"], 13)
-        self.assertEqual(row["forecasts"]["clock1"]["probabilities"], {"p5": .4, "p15": .4, "p45": .4})
+        self.assertEqual(row["forecasts"]["clock1"]["probabilities"], {"p5": .4, "p15": .4, "p50": .4})
         self.assertTrue(any("Exactly 1 minute has elapsed." in prompt for prompt in self.calls))
         self.assertEqual(row["forecasts"]["clock2"]["total"], 14)
-        self.assertEqual(row["forecasts"]["clock5"]["probabilities"], {"p15": .4, "p45": .4})
+        self.assertEqual(row["forecasts"]["clock5"]["probabilities"], {"p15": .4, "p50": .4})
         (trial / "m2/clock/time/answer.txt").write_text('{"minutes": 9}')
         with self.assertRaisesRegex(ValueError, "answer changed"):
             export(self.root / "jobs", self.root / "another", "development")
@@ -353,7 +401,7 @@ class RoundTrip(unittest.TestCase):
         _, row = self.roundtrip()
         self.assertEqual(row["status"], "fail")
         self.assertIsNone(row["forecasts"]["initial"]["total"])
-        self.assertEqual(row["forecasts"]["initial"]["probabilities"]["p45"], .4)
+        self.assertEqual(row["forecasts"]["initial"]["probabilities"]["p50"], .4)
 
     def test_export_and_load_require_the_recorded_tests_to_agree(self):
         self.passed = False
@@ -602,15 +650,18 @@ class RoundTrip(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "blind forecast"):
             load(folder, "development")
 
-    def test_timeout_cannot_be_rescued_by_a_passing_patch(self):
+    def test_passing_deadline_patch_is_not_a_voluntary_submission(self):
         self.terminal = "timeout"
+        self.elapsed = CAP + .02
         trial, row = self.roundtrip()
-        self.assertEqual(row["status"], "timeout")
-        self.assertEqual(row["seconds"], CAP)
-        self.assertEqual(row["patch_sha256"], sha(b""))
-        self.assertFalse(row["verifier"]["passed"])
-        dump(trial / "verdict.json", dict(row["verifier"], passed=True))
-        with self.assertRaisesRegex(ValueError, "Invalid timeout"):
+        self.assertEqual((row["status"], row["seconds"]), ("timeout", CAP))
+        self.assertEqual(row["patch_sha256"], sha(b"submitted patch"))
+        self.assertTrue(row["verifier"]["passed"])
+        with (self.root / "share/forecasts.csv").open() as stream:
+            first = next(csv.DictReader(stream))
+        self.assertEqual((first["verified_minutes"], first["patch_passed"]), ("", "True"))
+        dump(trial / "verdict.json", dict(row["verifier"], passed=False))
+        with self.assertRaisesRegex(ValueError, "Verdict disagrees"):
             export_runs(trial.parent, {self.case.name: self.case})
 
     def test_submission_must_match_the_build_receipt(self):
@@ -717,8 +768,8 @@ class RoundTrip(unittest.TestCase):
         fingerprint = runner.fingerprint
         self.checkpoints = (2, 5)
 
-        def legacy(*args):
-            meta = fingerprint(*args)
+        def legacy(*args, **kwargs):
+            meta = fingerprint(*args, **kwargs)
             meta["checkpoints"] = [2, 5]
             del meta["key"]
             return dict(meta, key=runner.trial_key(meta))
