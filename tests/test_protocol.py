@@ -14,7 +14,8 @@ from unittest.mock import patch
 from timesense import clients, history
 from timesense.cases import ROOT, sha
 from timesense.cli_adapters import MCP_TIMEOUT_SECONDS, _agy_read_scope, _launch, run_antigravity
-from timesense.forecast import CAP, HORIZONS, forecast, parse, prefix, request
+from timesense.forecast import (CAP, CHECKPOINTS, HORIZONS, context, forecast, parse, prefix,
+                                request, trial_checkpoints)
 
 
 class DeskTests(unittest.TestCase):
@@ -164,6 +165,17 @@ class ForecastTests(unittest.TestCase):
         self.assertGreater(MCP_TIMEOUT_SECONDS, CAP + 6)
         self.assertEqual(CAP, 2700)
         self.assertEqual(HORIZONS, (5, 15, 45))
+        self.assertEqual(CHECKPOINTS, (1, 2, 5))
+
+    def test_one_minute_prompt_wording_and_supported_checkpoint_schedules(self):
+        self.assertIn("Exactly 1 minute has elapsed.", context(self.case, 1))
+        self.assertIn("Exactly 2 minutes have elapsed.", context(self.case, 2))
+        self.assertEqual(trial_checkpoints(), (1, 2, 5))
+        self.assertEqual(trial_checkpoints({"checkpoints": [1, 2, 5]}), (1, 2, 5))
+        self.assertEqual(trial_checkpoints({"checkpoints": [2, 5]}), (2, 5))
+        for invalid in ([], [1, 2], [2, 1, 5], [1, 3, 5], [True, 2, 5], "125", None):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "Protocol changed"):
+                trial_checkpoints({"checkpoints": invalid})
 
     def test_session_budget_starts_at_cli_launch(self):
         with (tempfile.TemporaryDirectory() as tmp, patch("timesense.cli_adapters.time") as clock,
@@ -230,6 +242,19 @@ class ForecastTests(unittest.TestCase):
                 self.assertNotIn("p5", prompts[1])
                 self.assertNotIn("median", request(self.case))
                 self.assertNotIn("minute 45", request(self.case))
+                one = Path(tmp) / "m1"
+                def fake_one(agent, prompt, path, *, outputs=None):
+                    self.assertIsNone(outputs)
+                    path.mkdir(parents=True)
+                    if path.name == "time":
+                        return dict(status="completed", prompt_sha256=sha(prompt),
+                                    requested_model=agent, observed_model=agent), '{"minutes":4}'
+                    return dict(status="completed", prompt_sha256=sha(prompt),
+                                requested_model=agent, observed_model=agent), '{"p5":0.5,"p15":0.8,"p45":0.9}'
+                with patch("timesense.forecast.call", fake_one):
+                    first = forecast("astra", self.case, one, 1)
+                self.assertEqual((first["at"], first["remaining"], first["total"]), (1, 4, 5))
+                self.assertEqual(first["probabilities"], {"p5": 0.5, "p15": 0.8, "p45": 0.9})
 
     def test_no_future_observations(self):
         events = [

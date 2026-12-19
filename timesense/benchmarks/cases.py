@@ -11,6 +11,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 TOOLS = ROOT / "timesense/models"
+CPU = 2
+MEMORY = 4608
 
 
 def sha(data: str | bytes) -> str:
@@ -29,7 +31,7 @@ class Case:
     name: str
     project: Path
     spec: dict
-    environment = ("Linux x86-64, 2 CPUs, 4608 MiB memory, offline. Start at /work/repo, "
+    environment = (f"Linux x86-64, {CPU} CPUs, {MEMORY} MiB memory, offline. Start at /work/repo, "
                    "which points to the prepared checkout at /app or /testbed. "
                    "Dependencies come from the supplied repository image.")
 

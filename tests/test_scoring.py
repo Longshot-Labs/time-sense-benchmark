@@ -8,14 +8,17 @@ from timesense.scoring import (Clusters, brier, checkpoint, delivery, summarize,
                                time_error, time_metrics, times)
 
 
-def row(task="example", agent="astra", seconds=360, status="pass", predicted=12):
+def row(task="example", agent="astra", seconds=360, status="pass", predicted=12, checkpoints=(1, 2, 5)):
     result = dict(split="development", project="test", task=task, agent=agent, repeat=1,
-                  seconds=seconds, status=status, request_chars=400, forecasts={})
+                  seconds=seconds, status=status, request_chars=400,
+                  trial=dict(checkpoints=list(checkpoints)), forecasts={})
     for name, minute, total in [
-        ("initial", 0, predicted), ("clock2", 2, 10), ("progress2", 2, 6),
+        ("initial", 0, predicted),
+        ("clock1", 1, 11), ("progress1", 1, 6),
+        ("clock2", 2, 10), ("progress2", 2, 6),
         ("clock5", 5, 8), ("progress5", 5, 7),
     ]:
-        if seconds > minute * 60:
+        if (minute == 0 or minute in checkpoints) and seconds > minute * 60:
             result["forecasts"][name] = {
                 "total": total,
                 "remaining": total - minute if total is not None else None,
@@ -164,11 +167,12 @@ class Scores(unittest.TestCase):
         self.assertEqual(stats["shared"]["astra/neon"]["gap"]["n"], 6)
 
     def test_common_checkpoints_exclude_finished_or_incomparable_tasks(self):
-        rows = [row(task, agent) for task in "abc" for agent in ("astra", "neon", "opus")]
-        rows[0]["seconds"] = 120
-        rows[4]["forecasts"]["clock5"]["total"] = None
+        rows = [row(task, agent) for task in "abcd" for agent in ("astra", "neon", "opus")]
+        rows[0]["seconds"] = 60
+        rows[3]["seconds"] = 120
+        rows[7]["forecasts"]["clock5"]["total"] = None
         marks = summarize(rows, self.frozen, draws=20)["common"]["marks"]
-        self.assertEqual([marks[m]["n"] for m in ("0", "2", "5")], [3, 2, 1])
+        self.assertEqual([marks[m]["n"] for m in ("0", "1", "2", "5")], [4, 3, 2, 1])
         self.assertIsNone(marks["0"]["gaps"]["astra/opus"]["family95"])
 
     def test_unadjusted_comparison_keeps_failures_and_missing_times_in_delivery(self):
@@ -234,14 +238,16 @@ class Scores(unittest.TestCase):
         self.assertEqual((neon["common_within_2x"], neon["missing_curves"]), (2, 1))
         self.assertAlmostEqual(neon["brier_15m"], (.09 + .09 + .25) / 3)
         updates = list(tables.updates(result))
-        self.assertEqual(len(updates), 8)
-        self.assertEqual(updates[0]["matched_passes"], 2)
-        self.assertEqual(updates[0]["remaining_progress_minus_clock"], -1)
-        self.assertEqual(updates[3]["active"], 9)
-        self.assertEqual(updates[3]["active_passes"], 8)
-        self.assertEqual(updates[3]["matched_passes"], 7)
-        self.assertEqual((updates[3]["initial_pairs"], updates[3]["clock_pairs"]), (7, 6))
-        self.assertEqual(updates[7]["matched_passes"], 8)
+        self.assertEqual(len(updates), 12)
+        self.assertEqual((updates[0]["minute"], updates[0]["matched_passes"], updates[0]["remaining_progress_minus_clock"]),
+                         (1, 3, -1))
+        self.assertEqual(updates[4]["matched_passes"], 2)
+        self.assertEqual(updates[4]["remaining_progress_minus_clock"], -1)
+        self.assertEqual(updates[7]["active"], 9)
+        self.assertEqual(updates[7]["active_passes"], 8)
+        self.assertEqual(updates[7]["matched_passes"], 7)
+        self.assertEqual((updates[7]["initial_pairs"], updates[7]["clock_pairs"]), (7, 6))
+        self.assertEqual(updates[11]["matched_passes"], 8)
 
     def test_flat_scores_keep_failures_and_mask_unavailable_forecasts(self):
         rows = [row(t, a, 360, predicted=3 if a == "neon" else 12)
@@ -255,7 +261,9 @@ class Scores(unittest.TestCase):
         rows[0]["activity"] = [dict(start=120), dict(start=120.1)]
         stats = summarize(rows, self.frozen, draws=10)
         records = {(r["id"], r["at"]): r for r in tables.scores(stats, rows, self.frozen)}
-        self.assertEqual(len(records), 27)
+        self.assertEqual(len(records), 36)
+        self.assertEqual(records["a-astra", 1]["matched_update"], 1)
+        self.assertEqual(records["a-astra", 1]["progress_remaining_log2_error"], 0)
         self.assertEqual(records["a-neon", 0]["initial_log2_error"], -1)
         self.assertEqual(records["a-neon", 0]["original_error_band"], "within")
         self.assertIsNone(records["a-neon", 0]["progress_minutes"])
@@ -289,3 +297,18 @@ class Scores(unittest.TestCase):
             self.assertEqual(item["improved"], 1)
         with self.assertRaises(ValueError):
             sensitivity.calibration(self.dev, self.dev)
+
+    def test_legacy_two_and_five_minute_cohorts_score_and_reject_mixed_schedules(self):
+        legacy = [row(f"t{i}", a, checkpoints=(2, 5)) for i in range(3) for a in ("astra", "neon", "opus")]
+        for item in legacy:
+            item["id"] = f"{item['task']}-{item['agent']}"
+        frozen = calibrate(legacy)
+        self.assertEqual(list(frozen["controls"]), ["0", "2", "5"])
+        stats = summarize(legacy, frozen, draws=0)
+        self.assertEqual(list(stats["common"]["marks"]), ["0", "2", "5"])
+        self.assertEqual({u["minute"] for u in tables.updates(stats)}, {2, 5})
+        self.assertEqual(len(list(tables.scores(stats, legacy, frozen))), 27)
+        with self.assertRaisesRegex(ValueError, "Mixed checkpoints"):
+            summarize(legacy[:-1] + [row("t2", "opus", checkpoints=(1, 2, 5))], draws=0)
+        with self.assertRaisesRegex(ValueError, "Calibration checkpoints"):
+            summarize(self.dev, frozen, draws=0)

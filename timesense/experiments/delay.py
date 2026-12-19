@@ -4,8 +4,8 @@ from collections import Counter, defaultdict
 from decimal import Decimal
 from statistics import median
 
-from .baselines import active
-from .forecast import CHECKPOINTS
+from .baselines import active, checkpoints_for
+from .forecast import trial_checkpoints
 
 DELAY = 75
 SLOWER = 30
@@ -39,13 +39,16 @@ def pair_record(ready, queued):
                  "queue_gate_sha256", "system"):
         if ready["trial"][name] != queued["trial"][name]:
             raise ValueError(f"Different {name} in queue pair")
+    marks = trial_checkpoints(ready["trial"])
+    if marks != trial_checkpoints(queued["trial"]):
+        raise ValueError("Different checkpoints in queue pair")
     gap = None
     if ready["status"] == queued["status"] == "pass":
         gap = float(Decimal(str(queued["seconds"])) - Decimal(str(ready["seconds"])))
     return dict(task=ready["task"], agent=ready["agent"], ready=ready["id"], queued=queued["id"],
                 queued_first=queued["build"]["started"] < ready["build"]["started"],
                 measured_queue=queued["runner"]["waited"], actual_gap=gap,
-                updates={str(m): contrast(ready, queued, m) for m in CHECKPOINTS})
+                updates={str(m): contrast(ready, queued, m) for m in marks})
 
 
 def center(rows):
@@ -87,4 +90,4 @@ def analyze(rows):
                 for wait in (0, DELAY)}
     return dict(pairs=data, outcomes=outcomes, paired_passes=len(gaps), median_gap=center(gaps),
                 slower=sum(g >= SLOWER for g in gaps), faster=sum(g < 0 for g in gaps),
-                marks={str(m): sensitivity(data, m) for m in CHECKPOINTS})
+                marks={str(m): sensitivity(data, m) for m in checkpoints_for(rows)})

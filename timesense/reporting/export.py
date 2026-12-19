@@ -8,7 +8,7 @@ from pathlib import Path
 from . import receipts, recognition, scoring, tables, timing
 from .baselines import delivered
 from .cases import dump, registry, sha
-from .forecast import HORIZONS, TIME, context, probability_question, request
+from .forecast import HORIZONS, TIME, context, probability_question, request, trial_checkpoints
 from .receipts import activity, check_clock, require, trial_record
 from .runner import CLIVersionChanged, check_capture, checkpoint_minutes, read
 
@@ -118,8 +118,7 @@ def validate_row(row, split, question):
     require(row["request_chars"] == len(question), "Request length mismatch")
     require(row["id"].startswith(f"{row['task']}-{row['agent']}-{row['repeat']}-{meta['key'][:10]}-")
             and re.fullmatch("[a-z0-9-]+", row["id"]), "Wrong trial identifier")
-    sealed = {k: v for k, v in meta.items() if k not in ("key", "started")}
-    require(meta["key"] == sha(json.dumps(sealed, sort_keys=True)), "Trial key mismatch")
+    receipts.check_trial_meta(meta)
     timeout = row["status"] == "timeout"
     verdict = row["verifier"]
     if not timeout:
@@ -135,12 +134,12 @@ def validate_row(row, split, question):
         require(row["original_verifier"].get("patch_sha256") == row["patch_sha256"], "Verdict and patch differ")
     for command in row.get("activity", []):
         receipts.check_shell_clock(command)
-    marks = {str(m) for m in checkpoint_minutes(row["seconds"])}
+    marks = {str(m) for m in checkpoint_minutes(row["seconds"], trial_checkpoints(meta))}
     require(marks == row["samples"].keys(), "Missing or extra snapshot")
     require(row["forecasts"].keys() == {"initial"} | {k + m for k in ("clock", "progress") for m in marks},
             "Missing or extra forecast")
     for name, f in row["forecasts"].items():
-        minute = 0 if name == "initial" else int(name[-1])
+        minute = 0 if name == "initial" else int(name.removeprefix("clock").removeprefix("progress"))
         receipts.check_forecast(f, minute, row["build"])
 
 
@@ -150,7 +149,11 @@ def validate_calls(row, question):
     receipts.check_sandbox(proof, meta)
     for name, f in row["forecasts"].items():
         point, curve = f["point_call"], f["curve_call"]
-        if name.startswith("progress"):
+        progress = name.startswith("progress")
+        if "hardware_sha256" in meta or "hardware" in meta:
+            receipts.check_forecast_note(point, meta.get("hardware"), progress, "time")
+            receipts.check_forecast_note(curve, meta.get("hardware"), progress, "probability")
+        if progress:
             require(point.get("outputs_sha256") and point["outputs_sha256"] == curve.get("outputs_sha256"),
                     "Progress output receipts disagree")
             require(f["evidence_sha256"], "Missing progress receipt")
@@ -169,7 +172,7 @@ def validate_calls(row, question):
             require(not call.get("tool_calls") and call["started"] >= row["build"]["ended"],
                     "Invalid recognition call")
             if name.startswith("clock"):
-                question_text = recognition.prompt(question, int(name[-1]),
+                question_text = recognition.prompt(question, int(name.removeprefix("clock")),
                                                    row["forecasts"]["initial"]["total"], meta["key"])
                 require(call["prompt_sha256"] == sha(question_text), "Recognition clock prompt changed")
     for call in timing.trial_calls(row):
@@ -201,6 +204,7 @@ def load(root: Path, split: str):
 def write_comparison(jobs, rows, agents):
     require(all("queue_seconds" not in r["trial"] for r in rows), "Compare delay runs separately")
     require(len({r["trial"].get("forecast_protocol") for r in rows}) <= 1, "Mixed forecast_protocol in comparison")
+    require(len({trial_checkpoints(r["trial"]) for r in rows}) <= 1, "Mixed checkpoints in comparison")
     timing.check_schedule(rows)
     stats = scoring.summarize(rows, agents=agents)
     stats["timing"] = timing.describe(rows, stats["common"])

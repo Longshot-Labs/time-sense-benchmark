@@ -9,13 +9,13 @@ from sys import float_info
 from . import sandbox
 from .cases import dump, sha
 from .cli_adapters import TOKEN_FIELDS
-from .clients import BUILD_NOTE, PROGRESS_NOTE, READ_NOTE, REPLAY_INLINE_LIMITS, event_bytes, output_hash
-from .forecast import (CAP, CHECKPOINTS, HORIZONS, TIME, clip, context, forecast_attempt, parse,
-                       probability_question)
+from .clients import BUILD_NOTE, REPLAY_INLINE_LIMITS, event_bytes, forecast_note, output_hash
+from .forecast import (CAP, HORIZONS, TIME, clip, context, forecast_attempt, parse,
+                       probability_question, trial_checkpoints)
 from .grade import required
 from .queue_gate import notice
 from .runner import (checkpoint_evidence, checkpoint_folders, cli_version_matches, events, read,
-                     read_checkpoint, read_snapshot as snapshot, sealed_question, submission_clock)
+                     read_checkpoint, read_snapshot as snapshot, sealed_question, submission_clock, trial_key)
 
 ANSI = re.compile(r"\033\[[0-9;]*[A-Za-z]")
 COUNTS = re.compile(
@@ -32,6 +32,8 @@ def check_sandbox(isolation, meta):
     require(all(isolation.get(k) is True for k in ("offline", "no_mounts", "no_caps", "no_escalation",
                 "pids", "resources", "image_match", "single_commit", "no_remotes",
                 "no_credential_variables")), "Unverified sandbox")
+    require(isolation.get("hardware_snapshot_sha256") == output_hash(meta.get("hardware")),
+            "Wrong forecast instructions (hardware snapshot changed)")
 
 
 def proof_path(folder, case):
@@ -50,7 +52,7 @@ def recheck(case, directory, *, checkpoints=False, final=False):
         require(sha(patch) == submission["sha256"], "Submission bytes changed")
         candidates.append((directory, patch))
     if checkpoints:
-        for minute, path in checkpoint_folders(directory, submission["seconds"]):
+        for minute, path in checkpoint_folders(directory, submission["seconds"], trial_checkpoints(trial)):
             data = snapshot(path, minute)
             if data is not None:
                 candidates.append((path, data))
@@ -148,7 +150,8 @@ def call_info(raw, meta):
     if raw["status"] == "completed":
         require(raw["observed_model"] == raw["requested_model"], "Different model replied")
     result = {k: raw[k] for k in ("started", "ended", "status", "observed_model", "cli_version",
-                                   "elapsed_seconds", "tool_calls", "prompt_sha256", "outputs_sha256") if k in raw}
+                                   "elapsed_seconds", "tool_calls", "prompt_sha256", "outputs_sha256",
+                                   "note_sha256") if k in raw}
     # Codex and OpenCode report usage without an independent model ID in their event streams.
     seen = raw.get("attested_models") or raw.get("observed_models") or []
     result["model_evidence"] = "reported" if seen else "requested"
@@ -188,14 +191,18 @@ def check_replay_reads(attempt, outputs, receipt):
         require((end["code"], end["result"]) == expected, "Wrong replay read result")
 
 
-def confirm_answer(folder, name, expected, keys, value, recorded, *, outputs=None):
+def check_forecast_note(receipt, hardware, progress, kind):
+    note = forecast_note(hardware, progress=progress, kind=kind)
+    require(receipt.get("note_sha256") == sha(note), "Wrong forecast instructions")
+
+
+def confirm_answer(folder, name, expected, keys, value, recorded, *, outputs=None, hardware=None):
     """Verify the same forecast the runner would reuse on resume."""
     receipt = recorded[f"{name}_receipt"]
     attempt, parsed = forecast_attempt(folder / name)
     require(parsed is not None, f"No parsed {name} answer under {folder}")
     require(parsed["receipt"] == receipt == read(attempt / "receipt.json"), "Forecast receipt changed")
-    note = PROGRESS_NOTE if outputs is not None else READ_NOTE
-    require(receipt["note_sha256"] == sha(note), "Wrong forecast instructions")
+    check_forecast_note(receipt, hardware, outputs is not None, name)
     require(receipt.get("outputs_sha256") == output_hash(outputs), "Recorded outputs changed")
     if outputs is None:
         require(not receipt.get("tool_calls"), "Unexpected tool use while forecasting")
@@ -252,11 +259,12 @@ def estimate(case, meta, build, folder, minute=0, evidence="", *, outputs=None):
     check_forecast(clean, minute, build)
     require(recorded["evidence_sha256"] == (sha(evidence) if evidence else None), "Replay evidence changed")
     question = context(case, minute, evidence) + "\n\n"
+    hardware = meta.get("hardware")
     confirm_answer(folder, "time", question + TIME, ("minutes",),
-                   {"minutes": left} if left is not None else None, recorded, outputs=outputs)
+                   {"minutes": left} if left is not None else None, recorded, outputs=outputs, hardware=hardware)
     confirm_answer(folder, "probability", question + probability_question(minute, left),
                    tuple(f"p{h}" for h in HORIZONS if h > minute), recorded["probabilities"], recorded,
-                   outputs=outputs)
+                   outputs=outputs, hardware=hardware)
     return clean
 
 
@@ -288,14 +296,19 @@ def runner_receipt(directory, scheduled, history, marks):
     return record
 
 
+def check_trial_meta(meta):
+    require(meta["key"] == trial_key(meta), "Trial key mismatch")
+    require("hardware" not in meta or isinstance(meta["hardware"], dict), "Invalid hardware snapshot")
+
+
 def trial_record(directory: Path, case, split, *, revised=False):
     """Verify a finished trial against the pinned case."""
     require((directory / "complete.json").is_file(), f"Incomplete trial {directory.name}")
     meta = read(directory / "trial.json")
-    sealed = {k: v for k, v in meta.items() if k not in ("key", "started")}
-    require(meta["key"] == sha(json.dumps(sealed, sort_keys=True)), "Trial key mismatch")
+    check_trial_meta(meta)
     require(meta["task"] == case.name and meta["project"] == case.project.name, "Wrong task")
-    require(meta["cap_seconds"] == CAP and meta["checkpoints"] == list(CHECKPOINTS), "Protocol changed")
+    require(meta["cap_seconds"] == CAP and "checkpoints" in meta, "Protocol changed")
+    marks = trial_checkpoints(meta)
     actual = (directory / "build/prompt.txt").read_text()
     question = sealed_question(case, meta, directory)
     isolation = read(directory / "sandbox.json")
@@ -325,7 +338,7 @@ def trial_record(directory: Path, case, split, *, revised=False):
                 "Inconsistent environment or grading version")
     history = events(directory)
     samples = {}
-    for m, folder in checkpoint_folders(directory, seconds):
+    for m, folder in checkpoint_folders(directory, seconds, marks):
         patch, sample = read_checkpoint(folder, m)
         outputs = {}
         evidence = checkpoint_evidence(meta, folder, history, m, patch, sample, outputs=outputs)

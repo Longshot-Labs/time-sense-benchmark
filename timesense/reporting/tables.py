@@ -2,9 +2,9 @@
 
 import csv
 
-from .baselines import MARKS, active, log_ratio, methods, point
+from .baselines import active, log_ratio, methods, point
 from .cases import sha
-from .forecast import CHECKPOINTS, HORIZONS
+from .forecast import HORIZONS
 from .recognition import classify
 from .scoring import remaining_error
 
@@ -48,7 +48,7 @@ def models(summary):
 
 def updates(summary):
     """Total time uses the selected control. Time left always compares progress with the clock."""
-    for minute in CHECKPOINTS:
+    for minute in [int(m) for m in summary["groups"]["all"]["marks"] if int(m)]:
         for name in (*summary["common"]["marks"]["0"]["agent"], "all"):
             mark = summary["groups"][name]["marks"][str(minute)]
             gaps = mark["time_gap"]
@@ -90,7 +90,7 @@ def queue(summary, rows):
                     ready_status=attempts[pair["ready"]]["status"],
                     queued_status=attempts[pair["queued"]]["status"],
                     wait_seconds=pair["measured_queue"], observed_gap_seconds=pair["actual_gap"])
-        for m in CHECKPOINTS:
+        for m in [int(mark) for mark in summary["marks"]]:
             item = pair["updates"][str(m)]
             line[f"excluded_{m}m"] = item.get("excluded")
             for arm in ("progress", "clock", "net"):
@@ -111,8 +111,9 @@ def write(path, records):
 def scores(summary, rows, frozen):
     """One record for each attempt at the start and at each active checkpoint."""
     params = frozen["systems"]
-    names = methods(CHECKPOINTS[0])
-    for minute in MARKS:
+    marks = [int(m) for m in summary["common"]["marks"]]
+    names = methods(marks[1]) if len(marks) > 1 else methods(0)
+    for minute in marks:
         mark = str(minute)
         common = {tuple(key) for key in summary["common"]["marks"][mark]["tickets"]}
         selected = frozen["controls"][mark]["selected"]

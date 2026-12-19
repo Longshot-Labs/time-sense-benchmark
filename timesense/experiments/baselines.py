@@ -4,10 +4,17 @@ import math
 from statistics import mean, median
 
 from .clients import MODELS
-from .forecast import CHECKPOINTS, HORIZONS
+from .forecast import CHECKPOINTS, HORIZONS, trial_checkpoints
 
 MARKS = (0, *CHECKPOINTS)
 SYSTEMS = tuple(MODELS)
+
+
+def checkpoints_for(rows):
+    schedules = {trial_checkpoints(r.get("trial") if isinstance(r.get("trial"), dict) else None) for r in rows}
+    if len(schedules) > 1:
+        raise ValueError("Mixed checkpoints in comparison")
+    return next(iter(schedules)) if schedules else CHECKPOINTS
 
 
 def roster(rows, expected=None):
@@ -79,6 +86,7 @@ def history(rows, agent, minute):
 def fit(development):
     if not development or any(r["split"] != "development" for r in development):
         raise ValueError("Only the development split can fit a control")
+    marks = (0, *checkpoints_for(development))
     params = {}
     for agent in SYSTEMS:
         errors = []
@@ -90,7 +98,7 @@ def fit(development):
                 errors.append(log_ratio(initial, remaining(r, 0)))
         params[agent] = dict(multiplier=2 ** -median(errors) if errors else 1.0,
                              multiplier_rows=len(errors),
-                             history={str(m): history(development, agent, m) for m in MARKS})
+                             history={str(m): history(development, agent, m) for m in marks})
     return params
 
 
@@ -135,13 +143,14 @@ def probability(row, minute, name, horizon, params):
 
 def select_controls(development):
     """Leave a whole development ticket out, including all repeats and systems."""
-    trials = {m: {name: [] for name in controls(m)} for m in MARKS}
+    marks = (0, *checkpoints_for(development))
+    trials = {m: {name: [] for name in controls(m)} for m in marks}
     for task in sorted({r["task"] for r in development}):
         params = fit([r for r in development if r["task"] != task])
         for row in development:
             if row["task"] != task or row["status"] != "pass":
                 continue
-            for minute in MARKS:
+            for minute in marks:
                 if not active(row, minute):
                     continue
                 estimates = {k: point(row, minute, k, params) for k in trials[minute]}

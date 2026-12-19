@@ -17,7 +17,7 @@ from timesense.cases import Case, dump, sha
 from timesense.clients import BUILD_NOTE, PROGRESS_NOTE, READ_NOTE, output_hash
 from timesense.export import export, export_runs, load, write_csv
 from timesense.forecast import CAP, request
-from timesense.receipts import check_replay_reads
+from timesense.receipts import check_replay_reads, trial_record
 from timesense.runner import run
 from timesense.study import attempt
 
@@ -40,12 +40,20 @@ class RoundTrip(unittest.TestCase):
         self.enterContext(patch("timesense.export.registry", return_value={"example": self.case}))
         self.calls = []
         self.system = {"model": "test", "effort": "high"}
+        self.hardware = {
+            "host_arch": "x86_64", "host_cpu": "Test CPU", "host_cpus": 8,
+            "host_memory_gib": 32, "host_os": "Linux 6.8",
+            "emulation": "native x86-64 execution (no emulation)",
+            "container_platform": "linux/amd64", "container_cpus": 2, "container_memory_mib": 4608,
+        }
+        self.detect = self.enterContext(patch("timesense.runner.detect_hardware", return_value=self.hardware))
         self.versions = {}
         self.proof = dict(uid=1000, image="pinned", base="start", offline=True, no_mounts=True,
                           no_caps=True, no_escalation=True, pids=True, resources=True, image_match=True,
                           single_commit=True, no_remotes=True, no_credential_variables=True)
         self.terminal = "completed"
         self.elapsed = 312
+        self.checkpoints = (1, 2, 5)
         self.valid = True
         self.minutes = 12
         self.passed = True
@@ -77,7 +85,9 @@ class RoundTrip(unittest.TestCase):
                       dict(id=2, start=301, command="edit"),
                       dict(id=2, end=303, code=0, result="Exit 0\nFUTURE")]
             (path / "events.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events))
-            for minute in (2, 5):
+            for minute in self.checkpoints:
+                if self.elapsed <= minute * 60:
+                    continue
                 folder = path.parent / f"m{minute}"
                 data = f"progress at {minute}\r\n+change\r\n".encode()
                 dump(folder / "snapshot.json", dict(start=minute * 60 - .5, end=minute * 60 - .2,
@@ -88,15 +98,16 @@ class RoundTrip(unittest.TestCase):
                       else 'Either {"minutes": 12} or {"minutes": 15}')
         else:
             answer = "My forecast. " + json.dumps({k: .4 for k in ("p5", "p15", "p45") if k in prompt})
+        note = kwargs.get("note") or (BUILD_NOTE if kwargs.get("cid") else READ_NOTE)
         info = dict(requested_model="test", observed_model="test", status=status, usage={},
                     elapsed_seconds=seconds, started=start.isoformat(),
                     ended=(start + timedelta(seconds=seconds)).isoformat(),
-                    note_sha256=sha(BUILD_NOTE if kwargs.get("cid") else READ_NOTE),
+                    note_sha256=sha(note),
                     prompt_sha256=sha(prompt))
         if (outputs := kwargs.get("outputs")) is not None:
             self.assertEqual(path.parent.name, "progress")
             dump(path / "private/outputs.json", outputs)
-            info.update(note_sha256=sha(PROGRESS_NOTE), outputs_sha256=output_hash(outputs),
+            info.update(note_sha256=sha(kwargs.get("note") or PROGRESS_NOTE), outputs_sha256=output_hash(outputs),
                         reads_sha256=sha(b""), provider="codex", tool_calls=1)
         if kwargs.get("cid"):
             info["shell_sha256"] = sha((path / "events.jsonl").read_bytes())
@@ -118,7 +129,7 @@ class RoundTrip(unittest.TestCase):
 
         def fake_trial(case, root, agent, *, image=None, allow_ungraded=False, directory=None, **kwargs):
             target = Path(directory)
-            dump(target / "sandbox.json", self.proof)
+            dump(target / "sandbox.json", self.proof | dict(hardware_snapshot_sha256=output_hash(self.hardware)))
             try:
                 captured = runner.execute(request(case), "astra", "one", self.proof["base"], target)
             except sandbox.BuildTimeout:
@@ -132,28 +143,55 @@ class RoundTrip(unittest.TestCase):
               patch("timesense.sandbox.trial", side_effect=fake_trial) as trial_call,
               patch("timesense.forecast.call", side_effect=self.call),
               patch("timesense.runner.call", side_effect=self.call)):
-            trial = run(self.case, "astra", 1, jobs, defer=True)
+            key = runner.fingerprint(self.case, "astra", 1)["key"]
+            trial = run(self.case, "astra", 1, jobs, defer=True, expected_key=key)
             self.assertEqual(len(self.calls), 3)
+            self.assertTrue((trial / "submission.json").exists())
             self.assertFalse((trial / "complete.json").exists())
+            self.detect.return_value = dict(self.hardware, host_memory_gib=64)
+            self.assertEqual(run(self.case, "astra", 1, jobs, expected_key=key), trial)
             self.assertEqual(run(self.case, "astra", 1, jobs), trial)
-            self.assertEqual(run(self.case, "astra", 1, jobs), trial)
+            self.detect.assert_called_once_with()
             self.assertEqual(trial_call.call_count, 1)
             self.assertEqual(len(graded), int(self.terminal == "completed" and self.elapsed <= CAP))
             self.assertEqual(capture.call_count, len(graded))
-        self.assertEqual(len(self.calls), 11)
+        seconds = CAP if self.terminal == "timeout" else min(CAP, self.elapsed)
+        active = [m for m in self.checkpoints if seconds > 60 * m]
+        self.assertEqual(len(self.calls), 3 + 4 * len(active))
         self.assertNotIn("p45", self.calls[0])
         self.assertIn("p45", self.calls[1])
         self.assertNotIn("p45", self.calls[2])
-        self.assertNotIn("TESTS PASSED", (trial / "m2/evidence.txt").read_text())
-        self.assertIn("TESTS PASSED", (trial / "m5/evidence.txt").read_text())
-        self.assertNotIn("FUTURE", (trial / "m5/evidence.txt").read_text())
+        if 1 in active:
+            self.assertNotIn("TESTS PASSED", (trial / "m1/evidence.txt").read_text())
+        if 2 in active:
+            self.assertNotIn("TESTS PASSED", (trial / "m2/evidence.txt").read_text())
+        if 5 in active:
+            self.assertIn("TESTS PASSED", (trial / "m5/evidence.txt").read_text())
+            self.assertNotIn("FUTURE", (trial / "m5/evidence.txt").read_text())
         rows = export(jobs, out, "development")
         write_csv(out / "forecasts.csv", rows)
         self.assertEqual(load(out, "development"), rows)
         self.assertNotIn("PRIVATE CLI MATERIAL", (out / "attempts.jsonl").read_text())
         self.assertNotIn("TESTS PASSED", (out / "attempts.jsonl").read_text())
-        self.assertEqual(len((out / "forecasts.csv").read_text().splitlines()), 6)
+        self.assertEqual(len((out / "forecasts.csv").read_text().splitlines()), 2 + 2 * len(active))
         return trial, rows[0]
+
+    def test_resumed_forecasts_use_the_original_hardware_and_reject_edits(self):
+        trial, row = self.roundtrip()
+        self.assertEqual(row["trial"]["hardware"], self.hardware)
+        receipt = runner.read(trial / "m2/progress/time/receipt.json")
+        self.assertEqual(receipt["note_sha256"], sha(clients.forecast_note(self.hardware, progress=True)))
+        for change in (dict(docker_os="edited"), dict(host_memory_gib=64)):
+            row["trial"]["hardware"] = self.hardware | change
+            if "host_memory_gib" in change:  # Even a rewritten snapshot digest cannot change the forecast receipts.
+                row["sandbox"]["hardware_snapshot_sha256"] = output_hash(row["trial"]["hardware"])
+                dump(trial / "sandbox.json", row["sandbox"])
+            dump(trial / "trial.json", row["trial"])
+            with self.assertRaisesRegex(ValueError, "Wrong forecast instructions"):
+                trial_record(trial, self.case, "development")
+            (self.root / "share/attempts.jsonl").write_text(json.dumps(row) + "\n")
+            with self.assertRaisesRegex(ValueError, "Wrong forecast instructions"):
+                load(self.root / "share", "development")
 
     def test_compare_uses_saved_runs_without_changing_the_standard_export(self):
         trial, _ = self.roundtrip()
@@ -170,7 +208,7 @@ class RoundTrip(unittest.TestCase):
         with (jobs / "updates.csv").open() as stream:
             updates = [r for r in csv.DictReader(stream) if r["agent"] == "astra"]
         self.assertEqual([(r["minute"], r["control"], r["remaining_pairs"]) for r in updates],
-                         [("2", "clock", "1"), ("5", "clock", "1")])
+                         [("1", "clock", "1"), ("2", "clock", "1"), ("5", "clock", "1")])
         self.assertNotIn("TESTS PASSED", json.dumps(report))
 
     def test_local_export_counts_only_post_cutoff_parts_of_shell_commands(self):
@@ -178,7 +216,7 @@ class RoundTrip(unittest.TestCase):
         export_runs(trial.parent, {self.case.name: self.case})
         with (trial.parent / "forecasts.csv").open() as stream:
             times = {r["forecast"]: float(r["shell_seconds_remaining"]) for r in csv.DictReader(stream)}
-        self.assertEqual(times, dict(initial=121, clock2=3, progress2=3, clock5=2, progress5=2))
+        self.assertEqual(times, dict(initial=121, clock1=63, progress1=63, clock2=3, progress2=3, clock5=2, progress5=2))
         # The 301 s command is outside both replays. Its clock still affects these diagnostics.
         path = trial / "build/events.jsonl"
         receipt_path = trial / "build/receipt.json"
@@ -265,6 +303,9 @@ class RoundTrip(unittest.TestCase):
         self.assertEqual(row["verifier"]["harbor_checksum"], "chk")
         self.assertIn("Your median estimate of remaining minutes was 12.", self.calls[1])
         self.assertEqual(row["seconds"], 312)
+        self.assertEqual(row["forecasts"]["clock1"]["total"], 13)
+        self.assertEqual(row["forecasts"]["clock1"]["probabilities"], {"p5": .4, "p15": .4, "p45": .4})
+        self.assertTrue(any("Exactly 1 minute has elapsed." in prompt for prompt in self.calls))
         self.assertEqual(row["forecasts"]["clock2"]["total"], 14)
         self.assertEqual(row["forecasts"]["clock5"]["probabilities"], {"p15": .4, "p45": .4})
         (trial / "m2/clock/time/answer.txt").write_text('{"minutes": 9}')
@@ -293,9 +334,8 @@ class RoundTrip(unittest.TestCase):
         retry = copytree(trial, jobs / "retry")
         with self.assertRaisesRegex(ValueError, "Duplicate task"):
             export_runs(jobs, cases)
-        meta = {k: v for k, v in row["trial"].items() if k not in ("key", "started")}
-        meta["repeat"] = 2
-        dump(retry / "trial.json", dict(meta, key=sha(json.dumps(meta, sort_keys=True))))
+        meta = dict(row["trial"], repeat=2)
+        dump(retry / "trial.json", dict(meta, key=runner.trial_key(meta)))
         original = export_runs(jobs, cases)["astra"]
         self.assertEqual((original["passed"], original["infrastructure_failures"]), (1, 0))
         dump(jobs / "fault" / "trial.json", row["trial"])
@@ -303,7 +343,7 @@ class RoundTrip(unittest.TestCase):
         self.assertEqual(export_runs(jobs, cases)["astra"], dict(original, infrastructure_failures=1))
         self.assertEqual(export_runs(jobs, cases, repeats=(1, 2))["astra"]["passed"], 2)
         meta["system"] = dict(meta["system"], effort="low")
-        dump(retry / "trial.json", dict(meta, key=sha(json.dumps(meta, sort_keys=True))))
+        dump(retry / "trial.json", dict(meta, key=runner.trial_key(meta)))
         with self.assertRaisesRegex(ValueError, "Mixed reasoning efforts"):
             export_runs(jobs, cases, repeats=(1, 2))
 
@@ -355,7 +395,7 @@ class RoundTrip(unittest.TestCase):
 
     def test_historical_version_change_keeps_trial_and_counts_it_once(self):
         self.system["version"] = "1.5.30"
-        self.versions = dict.fromkeys(range(11), "1.5.31")
+        self.versions = dict.fromkeys(range(15), "1.5.31")
         self.versions[0] = "1.5.30"
         with patch("timesense.runner.check_initial_versions"):
             trial, _ = self.roundtrip()
@@ -383,8 +423,8 @@ class RoundTrip(unittest.TestCase):
 
     def test_version_change_on_last_replay_is_visible(self):
         self.system["version"] = "1.5.30"
-        self.versions = dict.fromkeys(range(11), "1.5.30")
-        self.versions[10] = "1.5.31"
+        self.versions = dict.fromkeys(range(15), "1.5.30")
+        self.versions[14] = "1.5.31"
         trial, _ = self.roundtrip()
         scores = export_runs(trial.parent, {self.case.name: self.case})["astra"]
         self.assertEqual(scores["cli_version_mismatches"], 1)
@@ -453,7 +493,7 @@ class RoundTrip(unittest.TestCase):
         trial, row = self.roundtrip()
         self.assertIn("fixture value", (trial / "build/events.jsonl").read_text())
         self.assertNotIn("fixture value", "".join(self.calls))
-        self.assertEqual(sum("[REDACTED]" in prompt for prompt in self.calls), 4)
+        self.assertEqual(sum("[REDACTED]" in prompt for prompt in self.calls), 6)
         frozen = trial / "m2/progress/time/private/outputs.json"
         original = frozen.read_bytes()
         self.assertNotIn(b"fixture value", original)
@@ -625,9 +665,9 @@ class RoundTrip(unittest.TestCase):
         with (patch("timesense.recognition.identity", return_value=self.system),
               patch("timesense.recognition.call", side_effect=classify) as launch):
             result = recognition.collect(self.case, trial, launch=True)
-            self.assertEqual(launch.call_count, 4)
+            self.assertEqual(launch.call_count, 6)
             self.assertEqual(recognition.collect(self.case, trial, launch=True), result)
-            self.assertEqual(launch.call_count, 4)
+            self.assertEqual(launch.call_count, 6)
         for question in answers:
             self.assertIn("you estimated 12 minutes", question)
             self.assertIn("between 6 and 24 minutes", question)
@@ -652,3 +692,48 @@ class RoundTrip(unittest.TestCase):
             self.assertEqual(recognition.collect(self.case, trial, launch=True), {})
             launch.assert_not_called()
         recognition.verify([row])
+
+    def test_one_minute_checkpoint_runs_between_one_and_two_minutes(self):
+        self.elapsed = 90
+        trial, row = self.roundtrip()
+        self.assertEqual(set(row["samples"]), {"1"})
+        self.assertEqual(set(row["forecasts"]), {"initial", "clock1", "progress1"})
+        self.assertTrue((trial / "m1/evidence.txt").exists())
+        self.assertFalse((trial / "m2").exists())
+        export_runs(trial.parent, {self.case.name: self.case}, compare=True)
+        with (trial.parent / "updates.csv").open() as stream:
+            updates = [r for r in csv.DictReader(stream) if r["agent"] == "astra"]
+        self.assertEqual([(r["minute"], r["active"], r["remaining_pairs"]) for r in updates],
+                         [("1", "1", "1"), ("2", "0", "0"), ("5", "0", "0")])
+
+    def test_submission_at_exact_one_minute_skips_one_minute_checkpoint(self):
+        self.elapsed = 60
+        trial, row = self.roundtrip()
+        self.assertEqual(row["samples"], {})
+        self.assertEqual(set(row["forecasts"]), {"initial"})
+        self.assertFalse((trial / "m1").exists())
+
+    def test_legacy_two_and_five_minute_trials_still_replay_export_and_compare(self):
+        fingerprint = runner.fingerprint
+        self.checkpoints = (2, 5)
+
+        def legacy(*args):
+            meta = fingerprint(*args)
+            meta["checkpoints"] = [2, 5]
+            del meta["key"]
+            return dict(meta, key=runner.trial_key(meta))
+
+        with patch.object(runner, "fingerprint", legacy):
+            trial, row = self.roundtrip()
+        self.assertEqual(row["trial"]["checkpoints"], [2, 5])
+        self.assertEqual(set(row["samples"]), {"2", "5"})
+        self.assertFalse((trial / "m1").exists())
+        export_runs(trial.parent, {self.case.name: self.case}, compare=True)
+        with (trial.parent / "updates.csv").open() as stream:
+            updates = [r for r in csv.DictReader(stream) if r["agent"] == "astra"]
+        self.assertEqual([(r["minute"], r["remaining_pairs"]) for r in updates], [("2", "1"), ("5", "1")])
+        bad = {k: v for k, v in row["trial"].items() if k != "key"}
+        bad["checkpoints"] = [1, 3, 5]
+        dump(trial / "trial.json", dict(bad, key=runner.trial_key(bad)))
+        with self.assertRaisesRegex(ValueError, "Protocol changed"):
+            export_runs(trial.parent, {self.case.name: self.case})

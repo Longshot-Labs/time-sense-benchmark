@@ -9,21 +9,23 @@ from timesense.cases import sha
 from timesense.export import activity, lines, load_patch, store, validate_row
 
 
-def attempt():
+def attempt(seconds=50, *, checkpoints=None):
     question = "Return the original string."
     meta = dict(task="identity", project="demo", agent="astra", repeat=1, image="test",
                 grader="test", cap_seconds=2700, request_sha256=sha(question))
+    if checkpoints is not None:
+        meta["checkpoints"] = list(checkpoints)
     key = sha(json.dumps(meta, sort_keys=True))
     start = dict(started="01", ended="02", elapsed_seconds=1, usage={})
     end = dict(started="03", ended="04", elapsed_seconds=1, usage={})
     forecast = dict(time_issue=None, probability_issue=None, at=0, remaining=6, total=6,
                     probabilities=dict(p5=0.2, p15=0.8, p45=0.9), point_call=start, curve_call=end)
     build = dict(prompt_sha256=sha(question), started="05", ended="06", status="completed",
-                 elapsed_seconds=100, usage={})
+                 elapsed_seconds=seconds, usage={})
     row = dict(id=f"identity-astra-1-{key[:10]}-001", trial=dict(meta, key=key), task="identity",
                project="demo", agent="astra", repeat=1, split="evaluation", status="pass",
                verifier=dict(passed=True, image="test", grader="test", patch_sha256=sha(b"")), request_chars=len(question),
-               build=build, forecasts=dict(initial=forecast), seconds=100, samples={}, patch_sha256=sha(b""))
+               build=build, forecasts=dict(initial=forecast), seconds=seconds, samples={}, patch_sha256=sha(b""))
     return row, question
 
 
@@ -33,14 +35,29 @@ class ExportTests(unittest.TestCase):
         validate_row(row, "evaluation", question)
         result = next(lines([row]))
         self.assertEqual(result["delivered5"], 1)
-        self.assertAlmostEqual(result["verified_minutes"], 100 / 60)
+        self.assertAlmostEqual(result["verified_minutes"], 50 / 60)
         row["status"] = "fail"
         row["verifier"]["passed"] = False
         validate_row(row, "evaluation", question)
         result = next(lines([row]))
         self.assertEqual(result["delivered45"], 0)
         self.assertIsNone(result["verified_minutes"])
-        self.assertEqual(result["observed_seconds"], 100)
+        self.assertEqual(result["observed_seconds"], 50)
+
+    def test_one_minute_cutoff_boundary_and_legacy_schedule(self):
+        exact, question = attempt(seconds=60)
+        validate_row(exact, "evaluation", question)
+        legacy, question = attempt(seconds=100, checkpoints=(2, 5))
+        validate_row(legacy, "evaluation", question)
+        active, question = attempt(seconds=100, checkpoints=(1, 2, 5))
+        with self.assertRaisesRegex(ValueError, "Missing or extra snapshot"):
+            validate_row(active, "evaluation", question)
+        replay = dict(active["forecasts"]["initial"], at=1, remaining=5, total=6,
+                      point_call=dict(started="07", ended="08", elapsed_seconds=1, usage={}),
+                      curve_call=dict(started="09", ended="10", elapsed_seconds=1, usage={}))
+        active["samples"] = {"1": dict(sha256=sha(b""), start=56.5, end=57.0)}
+        active["forecasts"].update(clock1=replay, progress1=replay)
+        validate_row(active, "evaluation", question)
 
     def test_only_progress_rows_describe_patch_availability(self):
         row, _ = attempt()
@@ -71,7 +88,7 @@ class ExportTests(unittest.TestCase):
 
     def test_consistency_checks_fail_closed(self):
         for change in [
-            lambda r: r.update(seconds=99),
+            lambda r: r.update(seconds=49),
             lambda r: r.update(activity=[{"start": -1}]),
             lambda r: r.update(activity=[{"start": 5, "end": 4}]),
             lambda r: r["build"].update(status="timeout"),

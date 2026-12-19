@@ -11,7 +11,9 @@ from . import sandbox
 from .cases import TOOLS, dump, sha
 from .cli_adapters import MCP_TIMEOUT_SECONDS
 from .clients import BUILD_NOTE, PROGRESS_NOTE, READ_NOTE, call, event_bytes, identity, now
-from .forecast import CAP, CHECKPOINTS, SNAPSHOT_LEADS, Unavailable, forecast, prefix, request
+from .forecast import (CAP, CHECKPOINTS, SNAPSHOT_LEADS, Unavailable,
+                       forecast, prefix, request, trial_checkpoints)
+from .hardware import detect_hardware
 
 
 class CLIVersionChanged(ValueError):
@@ -58,13 +60,14 @@ def events(directory):
     return [json.loads(line) for line in data.splitlines()]
 
 
-def checkpoint_minutes(seconds):
+def checkpoint_minutes(seconds, checkpoints=None):
     """A submission exactly at a checkpoint gets no forecast there."""
-    return [m for m in CHECKPOINTS if seconds > 60 * m]
+    marks = CHECKPOINTS if checkpoints is None else checkpoints
+    return [m for m in marks if seconds > 60 * m]
 
 
-def checkpoint_folders(directory, seconds):
-    for minute in checkpoint_minutes(seconds):
+def checkpoint_folders(directory, seconds, checkpoints=None):
+    for minute in checkpoint_minutes(seconds, checkpoints):
         yield minute, directory / f"m{minute}"
 
 
@@ -76,6 +79,12 @@ def replay_arms(key, minute, *, recognition=False):
     return arms
 
 
+def trial_key(meta):
+    # Hardware is captured at launch and checked against the sandbox and forecast receipts.
+    sealed = {k: v for k, v in meta.items() if k not in ("key", "started", "hardware")}
+    return sha(json.dumps(sealed, sort_keys=True))
+
+
 def fingerprint(case, agent, repeat, queue_seconds=None):
     config = dict(task=case.name, project=case.project.name, agent=agent, repeat=repeat,
                   system=identity(agent), image=sandbox.image_id(case), grader=case.grader_digest,
@@ -83,6 +92,7 @@ def fingerprint(case, agent, repeat, queue_seconds=None):
                   cap_seconds=CAP, checkpoints=list(CHECKPOINTS),
                   mcp_timeout_seconds=MCP_TIMEOUT_SECONDS, request_sha256=sha(request(case)),
                   forecast_protocol=sha(Path(__file__).with_name("forecast.py").read_bytes()),
+                  hardware_sha256=sha(Path(__file__).with_name("hardware.py").read_bytes()),
                   desk_sha256=sha((TOOLS / "desk.py").read_bytes()),
                   queue_gate_sha256=sha((TOOLS / "queue_gate.py").read_bytes()),
                   adapter_sha256=sha((TOOLS / "cli_adapters.py").read_bytes()),
@@ -93,7 +103,7 @@ def fingerprint(case, agent, repeat, queue_seconds=None):
         if type(queue_seconds) is not int or not 0 <= queue_seconds <= 100:
             raise ValueError("Runner queue must be between 0 and 100 seconds")
         config["queue_seconds"] = queue_seconds
-    return {**config, "key": sha(json.dumps(config, sort_keys=True))}
+    return {**config, "key": trial_key(config)}
 
 
 def snapshot(cid, base, directory, started, stop):
@@ -196,7 +206,7 @@ def build(case, meta, directory):
         dump(directory / "runner.json", dict(wait_seconds=meta["queue_seconds"]))
     print(f"{directory.name} forecasting", flush=True)
     sealed_question(case, meta, directory)
-    first = forecast(meta["agent"], case, directory / "initial")
+    first = forecast(meta["agent"], case, directory / "initial", hardware=meta.get("hardware"))
     check_initial_versions(meta, first)
     print(f"{directory.name} sealed {first['remaining']} minutes, launching", flush=True)
     patch, verdict = sandbox.trial(case, directory / "harbor", "timesense.sandbox:Builder",
@@ -247,7 +257,7 @@ def replays(case, meta, directory):
     sealed_question(case, meta, directory)
     submitted = read(directory / "submission.json")
     rows = events(directory)
-    for minute, checkpoint in checkpoint_folders(directory, submitted["seconds"]):
+    for minute, checkpoint in checkpoint_folders(directory, submitted["seconds"], trial_checkpoints(meta)):
         checkpoint.mkdir(exist_ok=True)
         patch, sample = read_checkpoint(checkpoint, minute)
         outputs = {}
@@ -258,7 +268,8 @@ def replays(case, meta, directory):
             if not (folder / "forecast.json").exists():
                 estimate = forecast(meta["agent"], case, folder, minute,
                                     evidence if arm == "progress" else "",
-                                    outputs=outputs if arm == "progress" else None)
+                                    outputs=outputs if arm == "progress" else None,
+                                    hardware=meta.get("hardware"))
                 print(f"{directory.name} at {minute}m with {arm}: {estimate['total']} total", flush=True)
 
 
@@ -279,17 +290,22 @@ def run(case, agent: str, repeat: int, root: Path, *, defer=False,
             raise RuntimeError(f"Unfinished trial at {directory}. Check its owner before retrying.")
         directory = None
     if directory is None:
+        trial_meta = dict(meta, hardware=detect_hardware(), started=now())
         directory = root / f"{stem}-{len(slots)+1:03d}"
         directory.mkdir(mode=0o700, parents=True)
-        dump(directory / "trial.json", {**meta, "started": now()})
+        dump(directory / "trial.json", trial_meta)
         try:
-            build(case, meta, directory)
+            build(case, trial_meta, directory)
         except Exception as exc:
             dump(directory / "fault.json", dict(kind=type(exc).__name__, detail=str(exc)[:500], ended=now()))
             raise
+    else:
+        trial_meta = read(directory / "trial.json")
+        if trial_meta["key"] != meta["key"] or trial_key(trial_meta) != meta["key"]:
+            raise ValueError("Trial key mismatch")
     if not (directory / "verdict.json").exists():
-        grade(case, meta, directory)
+        grade(case, trial_meta, directory)
     if not defer:
-        replays(case, meta, directory)
+        replays(case, trial_meta, directory)
         dump(directory / "complete.json", dict(ended=now()))
     return directory

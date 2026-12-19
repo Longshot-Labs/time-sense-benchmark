@@ -42,7 +42,7 @@ uv run --locked python -m timesense run openlibrary-00bec1e7 astra
 uv run --locked python -m timesense export
 ```
 
-The clock runs from CLI launch to exit, including startup and shutdown. Image and workspace preparation, forecasts and external grading are excluded. Shell commands share the 45-minute session deadline. Runs still active at minutes 2 and 5 get clock-only and progress replays after submission. Progress includes only results returned by the cutoff. Replays of older AGY trials still withhold output at the original 180-second client deadline.
+The clock runs from CLI launch to exit, including startup and shutdown. Image and workspace preparation, forecasts and external grading are excluded. Shell commands share the 45-minute session deadline. Runs still active at minutes 1, 2 and 5 get clock-only and progress replays after submission. Earlier saved runs retain their recorded `(2, 5)` checkpoints. Progress includes only results returned by the cutoff. Replays of older AGY trials still withhold output at the original 180-second client deadline.
 
 Export checks the receipts and writes `forecasts.csv` and `summary.json` under `jobs/swe-bench-pro-v2/runs/`. Use the same `--jobs DIR` on run and export to isolate a cohort. The summary scores each client’s initial forecasts on its own attempts.
 

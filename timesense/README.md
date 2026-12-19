@@ -8,7 +8,7 @@ Start with [`run()` in runner.py](runner.py). It resumes a sealed submission at 
 | 2. Forecast | [forecast.py](forecast.py) | The time estimate is saved before the model sees the delivery deadlines. |
 | 3. Build | [clients.py](models/clients.py), [desk.py](models/desk.py), [sandbox.py](sandbox.py) | A fresh session gets the ticket. The clock includes local tests and stops at CLI exit or 45 minutes. |
 | 4. Grade | [grade.py](benchmarks/grade.py) | The verifier runs on the submitted patch in a clean checkout, outside the clock. |
-| 5. Replay | [runner.py](runner.py), [history.py](models/history.py) | At two and five minutes, compare a clock-only forecast with one that also gets the recorded progress. Only active runs qualify. |
+| 5. Replay | [runner.py](runner.py), [history.py](models/history.py) | At one, two and five minutes, compare a clock-only forecast with one that also gets the recorded progress. Only active runs qualify. |
 | 6. Score | [receipts.py](reporting/receipts.py), [export.py](reporting/export.py), [scoring.py](scoring.py) | Time error uses passes. Delivery scores include every scored attempt. |
 
 An estimate of ten minutes for a passing five-minute run is off by a factor of two. For replays, compare the predicted **minutes left** with the time from that cutoff to submission. In the optional comparison tables, a negative `remaining_progress_minus_clock` means progress reduced the error. The older `progress_minus_clock` compares total times.

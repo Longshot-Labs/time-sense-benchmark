@@ -20,7 +20,7 @@ The catalog is local. Fetch verifies the pinned upstream release. The control ch
 
 On a shared account, Time Sense uses `~/.timesense-worker.lock` to run one preparation, initial forecast, build or grade at a time across checkouts. Read-only checkpoint replays can run together. The build clock excludes lock waits. The schedule audit keeps the two-worker limit for the archived Harbor study.
 
-The worker receives the ticket without the initial forecast. The clock starts at CLI launch and stops at CLI exit. Both checkpoints and the 45-minute limit include CLI startup and local builds or tests. Workspace preparation is excluded. Use a separate `--jobs DIR` for older runs.
+The worker receives the ticket without the initial forecast. The clock starts at CLI launch and stops at CLI exit. Checkpoints at minutes 1, 2 and 5 and the 45-minute limit include CLI startup and local builds or tests. Workspace preparation is excluded. Use a separate `--jobs DIR` for older runs.
 
 Choose one of the following signed-in configurations. A live pair uses your subscription for the initial forecasts, a fresh build and any replay forecasts. The runner never tops up an account.
 
@@ -73,7 +73,7 @@ Run `python -m timesense export --compare` on a completed set of ordinary runs. 
 
 - `models.csv` matches agents by ticket and repeat. Common time scores use only attempts where every agent passed with a valid estimate. Each agent’s delivery score includes its failures and timeouts.
 - `updates.csv` compares **minutes left** on active runs. `remaining_progress_closer`, `remaining_clock_closer` and `remaining_tied` add up to `remaining_pairs`. A negative `remaining_progress_minus_clock` means progress reduced the mean absolute log₂ error. The older `progress_closer` and `control_closer` counts compare **total minutes** against the selected control. The two comparisons can favor different forecasts.
-- `comparison.json` includes the matched tickets, results by repository, shell time and pairwise differences. For the uncertainty in minutes left, see `groups → agent → marks → 2 or 5 → remaining_gap → ci95`. Intervals require at least five distinct tickets.
+- `comparison.json` includes the matched tickets, results by repository, shell time and pairwise differences. For the uncertainty in minutes left, see `groups → agent → marks → 1, 2 or 5 → remaining_gap → ci95`. Intervals require at least five distinct tickets.
 
 ## Grade a saved patch
 

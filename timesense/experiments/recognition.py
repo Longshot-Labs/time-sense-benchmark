@@ -9,7 +9,7 @@ from . import sandbox
 from .baselines import log_ratio, point
 from .cases import sha
 from .clients import READ_NOTE, call, identity
-from .forecast import Unavailable, context
+from .forecast import Unavailable, context, trial_checkpoints
 from .receipts import call_info, require
 from .runner import (checkpoint_evidence, checkpoint_folders, events, read,
                      read_checkpoint, replay_arms, sealed_question)
@@ -85,7 +85,7 @@ def collect(case, directory, *, launch=False):
     question = sealed_question(case, meta, directory)
     history = events(directory)
     result = {}
-    for m, folder in checkpoint_folders(directory, submission["seconds"]):
+    for m, folder in checkpoint_folders(directory, submission["seconds"], trial_checkpoints(meta)):
         patch, sample = read_checkpoint(folder, m)
         evidence = checkpoint_evidence(meta, folder, history, m, patch, sample)
         for arm in replay_arms(meta["key"], m, recognition=True):

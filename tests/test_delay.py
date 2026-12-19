@@ -13,9 +13,10 @@ from timesense.tables import queue
 from timesense.runner import read
 
 
-def pair():
+def pair(checkpoints=(2, 5)):
     trial = dict(queue_seconds=0, image="linux", request_sha256="same", grader="same",
-                 forecast_protocol="v1", system="astra", desk_sha256="shell", queue_gate_sha256="gate")
+                 forecast_protocol="v1", system="astra", desk_sha256="shell", queue_gate_sha256="gate",
+                 checkpoints=list(checkpoints))
     ready = dict(task="x", project="proj", repeat=2, agent="astra", id="ready", trial=trial,
                  status="pass", seconds=224, runner=dict(waited=0, visible_at=["2"]),
                  build=dict(started="01"), forecasts=dict(progress2=dict(total=4, remaining=2),
@@ -103,4 +104,8 @@ class QueueTests(unittest.TestCase):
                 analyze(rows)
         queued["trial"]["grader"] = "different"
         with self.assertRaises(ValueError):
+            analyze([ready, queued])
+        ready, queued = pair(checkpoints=(1, 2, 5))
+        queued["trial"]["checkpoints"] = [2, 5]
+        with self.assertRaisesRegex(ValueError, "checkpoints"):
             analyze([ready, queued])

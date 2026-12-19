@@ -15,13 +15,12 @@ from harbor.models.trial.config import AgentConfig, TaskConfig, TrialConfig
 from harbor.models.trial.error_policy import ErrorPolicyOverride
 from harbor.trial.trial import Trial
 
-from .cases import ROOT, dump, sha
+from .cases import CPU, MEMORY, ROOT, dump, sha
+from .clients import output_hash
 from .forecast import CAP, Unavailable, request
 from .grade import LIMIT
 
 JOBS = ROOT / "jobs/swe-bench-pro-v2"
-CPU = 2
-MEMORY = 4608
 PIDS = 512
 LIFECYCLE_TIMEOUT = 120
 REPO = "/work/repo"
@@ -217,6 +216,8 @@ class Builder(BaseAgent):
             short = (await environment.exec("hostname")).stdout.strip()
             cid = docker("inspect", "-f", "{{.Id}}", short, timeout=LIFECYCLE_TIMEOUT).decode().strip()
             proof = attest(cid, meta["image"])
+            if "hardware" in meta:
+                proof["hardware_snapshot_sha256"] = output_hash(meta["hardware"])
             dump(self.directory / "sandbox.json", proof)
             patch = await asyncio.to_thread(
                 runner.execute, instruction, meta["agent"], cid, proof["base"], self.directory

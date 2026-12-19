@@ -6,7 +6,7 @@ from collections import Counter, defaultdict
 from statistics import mean, median
 
 from . import recognition
-from .baselines import (MARKS, active, delivered, log_ratio, methods, observation,
+from .baselines import (active, checkpoints_for, delivered, log_ratio, methods, observation,
                         point, probability, remaining, roster)
 from .forecast import HORIZONS
 
@@ -270,13 +270,13 @@ def comparison(slots, score, clusters, agents, *, adjusted=False):
     return result
 
 
-def compare_systems(rows, params, clusters):
+def compare_systems(rows, params, clusters, schedule=None):
     """Separate solve rates, common-ticket duration accuracy and all-attempt delivery risk."""
     agents = roster(rows)
     slots = aligned(rows)
     passed = [s for s in slots if all(r["status"] == "pass" for r in s.values())]
     marks = {}
-    for minute in MARKS:
+    for minute in ((0, *checkpoints_for(rows)) if schedule is None else schedule):
         arms = forecast_arms(minute)
         names = methods(minute) if params else arms
         eligible = [s for s in passed if all(active(r, minute) for r in s.values())]
@@ -334,9 +334,13 @@ def summarize(rows, frozen=None, draws=DRAWS, *, agents=None):
     if not rows:
         raise ValueError("No attempts")
     agents = roster(rows, agents)
+    marks = (0, *checkpoints_for(rows))
     params = frozen["systems"] if frozen is not None else {}
-    if frozen is not None and (missing := set(agents) - params.keys()):
-        raise ValueError(f"Missing calibration for {sorted(missing)}")
+    if frozen is not None:
+        if missing := set(agents) - params.keys():
+            raise ValueError(f"Missing calibration for {sorted(missing)}")
+        if frozen["controls"].keys() != {str(m) for m in marks}:
+            raise ValueError("Calibration checkpoints do not match rows")
     keys = [(r["task"], r["agent"], r["repeat"]) for r in rows]
     if len(set(keys)) != len(keys):
         raise ValueError("Summarize one split and condition at a time")
@@ -348,8 +352,8 @@ def summarize(rows, frozen=None, draws=DRAWS, *, agents=None):
         groups[name] = dict(n=len(group), tasks=len({r["task"] for r in group}),
                             outcomes=dict(Counter(r["status"] for r in group)),
                             median_minutes=median(durations) if durations else None,
-                            marks={str(m): checkpoint(group, m, frozen, clusters) for m in MARKS})
-    common = compare_systems(rows, params, clusters)
+                            marks={str(m): checkpoint(group, m, frozen, clusters) for m in marks})
+    common = compare_systems(rows, params, clusters, marks)
     matched = {tuple(key) for key in common["marks"]["0"]["tickets"]}
     repos = {}
     for project in sorted({r["project"] for r in rows}):

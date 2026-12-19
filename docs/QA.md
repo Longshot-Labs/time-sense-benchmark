@@ -13,7 +13,7 @@ Pick one row in `forecasts.csv` and open the directory named by its `id` under [
 
 ## Replay a cutoff by hand
 
-Use `m2/` only if the build exceeded 120 seconds and `m5/` only if it exceeded 300. An early snapshot can exist even when the worker submitted before the cutoff.
+Use `m1/` only if the build exceeded 60 seconds, `m2/` only if it exceeded 120 and `m5/` only if it exceeded 300. Earlier `(2, 5)` trials keep only `m2/` and `m5/`. An early snapshot can exist even when the worker submitted before the cutoff.
 
 1. Read the clock and progress prompts. Both get the same elapsed time. Only progress gets `evidence.txt`. Neither gets the original prediction, final duration or verdict. Each probability call can see its own preceding time estimate.
 2. Pair starts and finishes by ID in `build/events.jsonl`. The replay numbers commands in start order. A command starting at 119.6 seconds and ending at 121.1 belongs in the two-minute history as pending. Its result must be absent from both the preview and `progress/*/private/outputs.json`. Check actual lookups in `progress/*/events.jsonl`, including retries. For a partial read, apply `offset` and `limit` to the masked result in characters, starting at zero. Older requests use `ID:offset`. If the receipt has a `replay_inline_limit`, a longer reply with no requested limit returns 8,000 characters and the next offset. Follow that offset in the masked text, excluding the continuation message.

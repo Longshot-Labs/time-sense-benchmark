@@ -39,14 +39,16 @@ class ReceiptTests(unittest.TestCase):
     def test_checkpoint_keeps_last_timely_capture(self):
         from timesense import runner
 
-        for end, expected in ((121, b"early"), (120, b"refresh")):
-            waits = []
-            with (self.subTest(end=end), patch.object(runner, "CHECKPOINTS", (2,)),
-                  patch.object(runner.time, "monotonic", side_effect=[0, 102, 103, 103, 117, end]),
-                  patch.object(runner.sandbox, "capture", side_effect=[b"early", b"refresh"])):
-                runner.snapshot("cid", "base", self.folder, 0, SimpleNamespace(wait=waits.append))
-                self.assertEqual(waits, [102, 14])
-                self.assertEqual(snapshot(self.folder / "m2", 2), expected)
+        for minute, start_lead, refresh_lead, cutoff in ((1, 42, 57, 60), (2, 102, 117, 120)):
+            for end, expected in ((cutoff + 1, b"early"), (cutoff, b"refresh")):
+                waits = []
+                with (self.subTest(minute=minute, end=end), patch.object(runner, "CHECKPOINTS", (minute,)),
+                      patch.object(runner.time, "monotonic",
+                                   side_effect=[0, start_lead, start_lead + 1, start_lead + 1, refresh_lead, end]),
+                      patch.object(runner.sandbox, "capture", side_effect=[b"early", b"refresh"])):
+                    runner.snapshot("cid", "base", self.folder, 0, SimpleNamespace(wait=waits.append))
+                    self.assertEqual(waits, [start_lead, refresh_lead - (start_lead + 1)])
+                    self.assertEqual(snapshot(self.folder / f"m{minute}", minute), expected)
 
     def test_recover_exact_patch_with_no_new_execution(self):
         raw = b"submitted patch"

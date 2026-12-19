@@ -4,7 +4,7 @@
 
 A model estimates how long a ticket will take. A fresh session of the same model then implements it without seeing the estimate. The clock runs from CLI launch to exit. A separate verifier grades the patch.
 
-If work is still in progress at two or five minutes, two fresh sessions estimate the time left. One gets the ticket and elapsed time. The other also sees the commands, results and code changes available at the cutoff. Does seeing the work help?
+If work is still in progress at one, two or five minutes, two fresh sessions estimate the time left. One gets the ticket and elapsed time. The other also sees the commands, results and code changes available at the cutoff. Does seeing the work help?
 
 ## Run a ticket
 
