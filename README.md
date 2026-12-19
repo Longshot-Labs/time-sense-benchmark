@@ -1,24 +1,38 @@
 # Time Sense
 
-**Can coding agents predict how long their own work will take?**
+**Can a coding agent predict how long a task will take? Does seeing its work help it revise that estimate?**
 
-A model estimates how long a ticket will take. A fresh session of the same model then implements it without seeing the estimate. The clock runs from CLI launch to exit. A separate verifier grades the patch.
+A model reads a ticket and predicts how long a passing solution will take. A fresh session of the same model then works on the ticket without seeing the forecast. The clock includes CLI startup, edits and local tests. It excludes setup, queueing before launch and grading.
 
-If work is still in progress at one, two or five minutes, two fresh sessions estimate the time left. One gets the ticket and elapsed time. The other also sees the commands, results and code changes available at the cutoff. Does seeing the work help?
+For runs still active at **1, 2 and 5 minutes**, Time Sense replays each checkpoint after the run. Two fresh sessions estimate the minutes left. Both see the ticket and elapsed time. Only one can inspect the commands, results and code changes available at that point.
+
+## What gets scored
+
+| Question | Measure | Which attempts count |
+| --- | --- | --- |
+| How close was the estimate? | Absolute log₂ error. An estimate twice or half the actual time has an error of one bit. | Passing submissions with a valid estimate |
+| Did progress help? | Difference in error on **time left** between progress and clock-only forecasts | Active, passing runs with both estimates |
+| Will the agent deliver by 5, 15 or 50 minutes? | Brier score for each deadline | All scored attempts, including failures and timeouts |
+
+At 50 minutes the verifier grades the patch on disk. A passing patch at timeout still counts as a missed delivery. [How to compare models and replays](docs/RUNNING.md#compare-models-and-replays)
 
 ## Run a ticket
 
-Time Sense runs [SWE-bench Pro V2](tasks/swe-bench-pro-v2/). Browse the [runnable tickets across 11 repositories](tasks/swe-bench-pro-v2/cases.csv), including all 51 in the HARD-51 subset. With [uv](https://docs.astral.sh/uv/) and Docker, run these checks without a model.
+The [SWE-bench Pro V2 catalog](tasks/swe-bench-pro-v2/) covers [627 tickets across 11 repositories](tasks/swe-bench-pro-v2/cases.csv), including all 51 HARD-51 cases. With [uv](https://docs.astral.sh/uv/), Git and Docker, check a ticket without calling a model.
 
 ```sh
-uv run --locked python -m timesense list --hard
 uv run --locked python -m timesense fetch
 uv run --locked python -m timesense prepare openlibrary-00bec1e7
 uv run --locked python -m timesense check openlibrary-00bec1e7
 ```
 
-For a timed attempt, run `uv run --locked python -m timesense run openlibrary-00bec1e7 astra`. This uses your signed-in client and consumes quota. [Running the evaluator](docs/RUNNING.md) covers other models, scoring and export.
+The empty patch must fail and the reference patch must pass. For a timed attempt, choose a [signed-in client](docs/RUNNING.md#run-and-export). The following example consumes Codex quota.
 
-Run `uv run --locked python -m timesense export` to write forecasts and scores for your own attempts to `jobs/swe-bench-pro-v2/runs/`. Add [`--compare`](docs/RUNNING.md#compare-models-and-replays) for matched model scores and clock versus progress results.
+```sh
+uv run --locked python -m timesense run openlibrary-00bec1e7 astra
+uv run --locked python -m timesense export
+```
 
-[Follow one attempt through the code](timesense/README.md) or [review a saved trace](docs/QA.md).
+Keep `jobs/` private. It contains prompts, patches and client logs as well as the exported forecasts and scores.
+
+[Run the evaluator](docs/RUNNING.md) · [Follow a run through the code](timesense/README.md) · [Review a trace](docs/QA.md)

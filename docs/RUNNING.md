@@ -1,6 +1,6 @@
 # Run Time Sense
 
-Time Sense uses SWE-bench Pro V2 for every live attempt. Install [uv](https://docs.astral.sh/uv/getting-started/installation/) and Docker. Use native x86-64 Linux for comparable timings. Each active container gets two CPUs and 4,608 MiB of memory. Emulation and overlapping builds can change elapsed times.
+Time Sense uses SWE-bench Pro V2 for every live attempt. Install [uv](https://docs.astral.sh/uv/getting-started/installation/), Git and Docker. Use native x86-64 Linux for comparable timings. Each active container gets two CPUs and 4,608 MiB of memory. Emulation and overlapping builds can change elapsed times.
 
 ## Prepare and check a ticket
 
@@ -20,7 +20,7 @@ The catalog is local. Fetch verifies the pinned upstream release. The control ch
 
 On a shared account, Time Sense uses `~/.timesense-worker.lock` to run one preparation, initial forecast, build or grade at a time across checkouts. Read-only checkpoint replays can run together. The build clock excludes lock waits.
 
-The worker receives the ticket without the initial forecast. The clock starts at CLI launch and stops at CLI exit. Checkpoints at minutes 1, 2 and 5 and the 50-minute limit include CLI startup and local builds or tests. Workspace preparation is excluded. Use a separate `--jobs DIR` for older runs.
+The worker receives the ticket without the initial forecast. The clock starts at CLI launch and stops at CLI exit. Checkpoints at minutes 1, 2 and 5 and the 50-minute limit include CLI startup and local builds or tests. Workspace preparation, offline forecasts and external grading are excluded.
 
 Choose a signed-in CLI below. A run uses your subscription for the initial forecasts, a fresh build and any replay forecasts. The runner never tops up an account.
 
@@ -49,7 +49,7 @@ The runner reuses controls when the image, grader and source match. Each jobs di
 
 ### Read the export
 
-`forecasts.csv` lists each estimate. `summary.json` groups results by agent. Only passing submissions with valid estimates enter the time error. Failures and timeouts miss all three deadlines. New verdicts identify the graded patch by SHA-256. Older runs without this hash remain readable.
+`forecasts.csv` lists each estimate. `summary.json` groups results by agent. Time error uses passing submissions with a valid estimate. A time forecast must contain one JSON object with a single positive, finite `minutes` number. The parser accepts surrounding prose. Invalid time estimates leave the error blank. The scorer substitutes 0.5 for missing probabilities. Failures and timeouts miss all three deadlines. New verdicts identify the graded patch by SHA-256. Older runs without this hash remain readable.
 
 Each forecast row repeats the build’s token counts. Count each build once. New runs include cache reads in input totals. For example, 40 fresh tokens and 300 cache reads give `build_input_tokens=340` and `build_cached_input_tokens=300`. Re-exporting older Neon runs preserves their original counts, which excluded cache reads from the input total.
 
