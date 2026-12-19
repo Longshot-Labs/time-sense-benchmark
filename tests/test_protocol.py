@@ -506,10 +506,10 @@ class ForecastTests(unittest.TestCase):
                 self.assertIsNone(_agy_read_scope(spec, raw, other))
 
     def test_linux_antigravity_shares_only_the_native_sign_in(self):
-        from timesense.cli_adapters import _agy_sign_in
+        from timesense.cli_adapters import _agy_session_env
 
-        with (tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, HOME=tmp),
-              patch.object(sys, "platform", "linux")):
+        with (tempfile.TemporaryDirectory() as tmp, patch.object(sys, "platform", "linux"),
+              patch.dict(os.environ, HOME=tmp, SSH_CONNECTION="host address", SSH_CLIENT="")):
             root = Path(tmp)
             folder = Path(".gemini/antigravity-cli")
             account = root / folder
@@ -519,7 +519,9 @@ class ForecastTests(unittest.TestCase):
                 (account / name).touch()
             with tempfile.TemporaryDirectory() as fresh:
                 home = Path(fresh)
-                _agy_sign_in(home)
+                env = _agy_session_env(home)
+                self.assertEqual(env["SSH_CLIENT"], "1")
+                self.assertNotIn("SSH_CONNECTION", env)
                 self.assertEqual({p.name for p in (home / folder).iterdir()}, login)
                 for name in login:
                     link = home / folder / name
@@ -530,10 +532,10 @@ class ForecastTests(unittest.TestCase):
             session = account / "antigravity-oauth-token-unified-session"
             session.unlink()
             with tempfile.TemporaryDirectory() as fresh:
-                _agy_sign_in(Path(fresh))
+                self.assertNotIn("SSH_CLIENT", _agy_session_env(Path(fresh)))
                 self.assertFalse((Path(fresh) / folder).exists())
                 session.symlink_to(account / "settings.json")
-                _agy_sign_in(Path(fresh))
+                self.assertNotIn("SSH_CLIENT", _agy_session_env(Path(fresh)))
                 self.assertFalse((Path(fresh) / folder).exists())
 
     def test_antigravity_isolates_startup_rules(self):
