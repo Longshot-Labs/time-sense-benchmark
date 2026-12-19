@@ -505,6 +505,37 @@ class ForecastTests(unittest.TestCase):
             for other in (schema / "shell.json", raw / "brain" / ("b" * 36) / reply, raw / "output.txt"):
                 self.assertIsNone(_agy_read_scope(spec, raw, other))
 
+    def test_linux_antigravity_shares_only_the_native_sign_in(self):
+        from timesense.cli_adapters import _agy_sign_in
+
+        with (tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, HOME=tmp),
+              patch.object(sys, "platform", "linux")):
+            root = Path(tmp)
+            folder = Path(".gemini/antigravity-cli")
+            account = root / folder
+            account.mkdir(parents=True)
+            login = {"antigravity-oauth-token-unified", "antigravity-oauth-token-unified-session"}
+            for name in login | {"GEMINI.md", "settings.json", "antigravity-oauth-token-unified.bak"}:
+                (account / name).touch()
+            with tempfile.TemporaryDirectory() as fresh:
+                home = Path(fresh)
+                _agy_sign_in(home)
+                self.assertEqual({p.name for p in (home / folder).iterdir()}, login)
+                for name in login:
+                    link = home / folder / name
+                    self.assertTrue(link.is_symlink())
+                    self.assertTrue(link.samefile(account / name))
+                    self.assertIsNone(_agy_read_scope({"brain": str(home / folder / "brain")}, root, link.resolve()))
+            self.assertTrue(all((account / name).is_file() for name in login))
+            session = account / "antigravity-oauth-token-unified-session"
+            session.unlink()
+            with tempfile.TemporaryDirectory() as fresh:
+                _agy_sign_in(Path(fresh))
+                self.assertFalse((Path(fresh) / folder).exists())
+                session.symlink_to(account / "settings.json")
+                _agy_sign_in(Path(fresh))
+                self.assertFalse((Path(fresh) / folder).exists())
+
     def test_antigravity_isolates_startup_rules(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, HOME=tmp, AGY_BIN=sys.executable):
             root = Path(tmp).resolve()

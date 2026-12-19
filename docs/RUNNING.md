@@ -36,6 +36,8 @@ Every forecast, build and replay requests `high`. The export records `requested_
 
 The runner finds each CLI on `PATH` or in `~/.local/bin`. Set `CODEX_BIN`, `AGY_BIN`, `CLAUDE_BIN` or `OPENCODE_BIN` to select a specific executable.
 
+Install the full Codex distribution, including its bundled `codex-code-mode-host` executable. For Neon on Linux, sign in with `agy login` under the account that runs the evaluator. The CLI can reuse its local sign-in from a temporary home outside the workspace. Its settings, history and project rules stay separate.
+
 For `deepseek`, sign in to OpenCode Go and check that `opencode models opencode-go` lists the model. Run `python -m timesense run openlibrary-00bec1e7 deepseek`. Each call uses a temporary home and session database. The CLI reports usage without independently confirming the served model revision.
 
 ```sh

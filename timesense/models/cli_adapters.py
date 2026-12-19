@@ -211,6 +211,21 @@ def _session_dirs(ctx):
     return workspace, logs
 
 
+def _agy_sign_in(home: Path):
+    """Make the native login available only to the CLI in its temporary home."""
+    if sys.platform == "darwin":
+        (home / "Library").symlink_to(Path.home() / "Library", target_is_directory=True)
+    elif sys.platform == "linux":
+        # File-backed Linux logins need both files. Leave host rules, settings and history behind.
+        folder = Path(".gemini/antigravity-cli")
+        names = ("antigravity-oauth-token-unified", "antigravity-oauth-token-unified-session")
+        files = [Path.home() / folder / name for name in names]
+        if all(f.is_file() and not f.is_symlink() for f in files):
+            (home / folder).mkdir(mode=0o700, parents=True)
+            for source in files:
+                (home / folder / source.name).symlink_to(source)
+
+
 def run_antigravity(ctx: dict[str, Any]) -> dict[str, Any]:
     agy_bin = resolve_binary("agy")
     model = ctx["model"]
@@ -219,11 +234,9 @@ def run_antigravity(ctx: dict[str, Any]) -> dict[str, Any]:
     home, ws = root / "home", root / "workspace"
     home.mkdir(mode=0o700, parents=True)
     ws.mkdir()
-    # Preserve native sign-in without importing the user's .gemini settings or rules.
+    _agy_sign_in(home)
     env = dict(_clean_host_env(), HOME=str(home))
-    if sys.platform == "darwin":
-        (home / "Library").symlink_to(Path.home() / "Library", target_is_directory=True)
-    elif "DBUS_SESSION_BUS_ADDRESS" in os.environ:
+    if sys.platform != "darwin" and "DBUS_SESSION_BUS_ADDRESS" in os.environ:
         env["DBUS_SESSION_BUS_ADDRESS"] = os.environ["DBUS_SESSION_BUS_ADDRESS"]
     brain = home / ".gemini/antigravity-cli/brain"
 
