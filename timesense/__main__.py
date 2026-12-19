@@ -1,0 +1,75 @@
+"""Run Time Sense on SWE-bench Pro V2."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+
+from . import catalog, runner, sandbox
+from .cases import registry
+from .clients import MODELS
+from .export import export_runs
+from .forecast import request
+from .verifier import JOBS, check
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="action", required=True)
+    commands.add_parser("list").add_argument("--hard", action="store_true", help="Show only HARD-51")
+    commands.add_parser("fetch", help="Fetch and verify the pinned upstream tasks")
+    export = commands.add_parser("export")
+    export.add_argument("--compare", action="store_true", help="Compare models and paired replay forecasts")
+    export.add_argument("--jobs", type=Path, default=JOBS / "runs")
+    export.add_argument("--repeats", type=int, nargs="+", default=[1], help="Planned repeat IDs (default: 1)")
+    for name in ("show", "prepare", "check", "grade", "run"):
+        cmd = commands.add_parser(name)
+        cmd.add_argument("task")
+        if name == "prepare":
+            cmd.add_argument("--prefetch-go", action="store_true", help="Cache reference Go dependency versions")
+        if name == "grade":
+            cmd.add_argument("--patch", type=Path, required=True)
+        if name == "run":
+            cmd.add_argument("agent", choices=MODELS)
+            cmd.add_argument("--repeat", type=int, default=1)
+            cmd.add_argument("--jobs", type=Path, default=JOBS / "runs")
+    args = parser.parse_args()
+    os.umask(0o077)
+
+    cases = registry()
+    if args.action == "list":
+        for name, case in cases.items():
+            if not args.hard or case.spec["hard"] == "1":
+                print(name)
+    elif args.action == "fetch":
+        catalog.fetch()
+        print(f"Verified {len(cases)} tasks at {catalog.REVISION}")
+    elif args.action == "export":
+        scores = export_runs(args.jobs, cases, repeats=args.repeats, compare=args.compare)
+        print(json.dumps(scores, indent=2))
+    else:
+        if args.task not in cases:
+            parser.error("Unknown task. Run python -m timesense list for case IDs.")
+        case = cases[args.task]
+        if args.action == "show":
+            print(request(case))
+        elif args.action == "prepare":
+            with sandbox.worker_slot():
+                case.build(prefetch_go=args.prefetch_go)
+        elif args.action == "check":
+            print(json.dumps(check(case, sandbox.image_id(case)), indent=2))
+        elif args.action == "grade":
+            print(json.dumps(sandbox.verify(case, args.patch.read_bytes()), indent=2))
+        else:
+            meta = runner.fingerprint(case, args.agent, args.repeat)
+            slot = f"{case.name}-{args.agent}-{args.repeat}"
+            for submission in args.jobs.glob(f"{slot}-*/submission.json"):
+                if runner.read(submission.with_name("trial.json"))["key"] != meta["key"]:
+                    parser.error(f"{slot} already has a submission under a different configuration. "
+                                 "Resume with the original configuration or use a separate --jobs directory.")
+            check(case, meta["image"], reuse=True)
+            print(runner.run(case, args.agent, args.repeat, args.jobs, expected_key=meta["key"]))
+
+
+if __name__ == "__main__":
+    main()

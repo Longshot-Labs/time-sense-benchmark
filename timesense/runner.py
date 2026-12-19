@@ -1,0 +1,296 @@
+"""One sealed pre-work forecast, fresh execution, offline grading and replay."""
+
+import json
+import random
+import threading
+import time
+from itertools import product
+from pathlib import Path
+from typing import NamedTuple
+
+from . import sandbox
+from .cases import TOOLS, dump, sha
+from .cli_adapters import MCP_TIMEOUT_SECONDS
+from .clients import BUILD_NOTE, PROGRESS_NOTE, READ_NOTE, call, event_bytes, identity, now
+from .forecast import CAP, CHECKPOINTS, EVIDENCE_VERSION, SNAPSHOT_LEADS, Unavailable, forecast, prefix, request
+from .verifier import grade
+
+
+class Question(NamedTuple):
+    """The environment, prompt and timing rule shared by every forecast in a trial."""
+
+    environment: str
+    ticket: str
+    clock_origin: str | None = "cli"
+
+    @classmethod
+    def from_trial(cls, case, meta):
+        # A missing origin identifies early CLI trials with the original prompt.
+        return cls(case.environment, case.ticket, meta.get("clock_origin"))
+
+
+class CLIVersionChanged(ValueError):
+    """Raised to skip the build if either initial forecast reports a different CLI version than the trial recorded."""
+
+
+def cli_version_matches(meta, receipt):
+    """Missing versions are unknown."""
+    expected = meta.get("system", {}).get("version")
+    observed = receipt.get("cli_version")
+    if not all(isinstance(v, str) and v.strip() for v in (expected, observed)):
+        return None
+    return expected.strip().removesuffix(" (Claude Code)") == observed.strip().removesuffix(" (Claude Code)")
+
+
+def check_initial_versions(meta, first):
+    for stage in ("time", "probability"):
+        receipt = first.get(f"{stage}_receipt", {})
+        if cli_version_matches(meta, receipt) is False:
+            raise CLIVersionChanged(f"Initial {stage} forecast CLI version changed from "
+                                    f"{meta['system']['version']} to {receipt['cli_version']}. Build skipped.")
+
+
+def sealed_question(case, meta, directory):
+    """Check the task prompt against its recorded hash and any saved copy before returning the question."""
+    question = Question.from_trial(case, meta)
+    prompt = request(question)
+    if sha(prompt) != meta["request_sha256"]:
+        raise ValueError("Execution request changed")
+    saved = directory / "build/prompt.txt"
+    if saved.is_file() and saved.read_text() != prompt:
+        raise ValueError("Execution prompt changed")
+    return question
+
+
+def read(path):
+    return json.loads(path.read_text())
+
+
+def events(directory):
+    build = directory / "build"
+    data = event_bytes(build)
+    receipt = read(build / "receipt.json")
+    if "shell_sha256" in receipt and sha(data) != receipt["shell_sha256"]:
+        raise ValueError("Changed shell log")
+    return [json.loads(line) for line in data.splitlines()]
+
+
+def checkpoint_minutes(seconds):
+    """A submission exactly at a checkpoint gets no forecast there."""
+    return [m for m in CHECKPOINTS if seconds > 60 * m]
+
+
+def checkpoint_folders(directory, seconds):
+    for minute in checkpoint_minutes(seconds):
+        yield minute, directory / f"m{minute}"
+
+
+def replay_arms(key, minute, *, recognition=False):
+    """The separate recognition experiment uses its own recorded order."""
+    seed = f"{key}/{minute}/order" if recognition else key + str(minute)
+    arms = ["clock", "progress"]
+    random.Random(seed).shuffle(arms)
+    return arms
+
+
+def fingerprint(case, agent, repeat, queue_seconds=None):
+    config = dict(task=case.name, project=case.project.name, agent=agent, repeat=repeat,
+                  system=identity(agent), image=sandbox.image_id(case), grader=case.grader_digest,
+                  clock_origin="cli", point_prose=True, curve_prose=True, cap_seconds=CAP, checkpoints=list(CHECKPOINTS),
+                  mcp_timeout_seconds=MCP_TIMEOUT_SECONDS,
+                  evidence_version=EVIDENCE_VERSION, verdict_patch=True, request_sha256=sha(request(case)),
+                  forecast_protocol=sha(Path(__file__).with_name("forecast.py").read_bytes()),
+                  desk_sha256=sha((TOOLS / "desk.py").read_bytes()),
+                  queue_gate_sha256=sha((TOOLS / "queue_gate.py").read_bytes()),
+                  adapter_sha256=sha((TOOLS / "cli_adapters.py").read_bytes()),
+                  clients_sha256=sha((TOOLS / "clients.py").read_bytes()),
+                  history_sha256=sha((TOOLS / "history.py").read_bytes()),
+                  notes_sha256=sha(BUILD_NOTE + READ_NOTE + PROGRESS_NOTE))
+    if queue_seconds is not None:
+        if type(queue_seconds) is not int or not 0 <= queue_seconds <= 100:
+            raise ValueError("Runner queue must be between 0 and 100 seconds")
+        config["queue_seconds"] = queue_seconds
+    return {**config, "key": sha(json.dumps(config, sort_keys=True))}
+
+
+def snapshot(cid, base, directory, started, stop):
+    # Keep the early diff when a refresh misses its deadline.
+    for minute, lead in product(CHECKPOINTS, SNAPSHOT_LEADS):
+        at = minute * 60
+        if stop.wait(max(0, started + at - lead - time.monotonic())):
+            break
+        checkpoint = directory / f"m{minute}"
+        checkpoint.mkdir(exist_ok=True)
+        record = dict(start=time.monotonic() - started)
+        if record["start"] >= at:
+            continue
+        try:
+            patch = sandbox.capture(cid, base)
+            record["end"] = time.monotonic() - started
+            if record["end"] <= at:
+                (checkpoint / "working.patch").write_bytes(patch)
+                record["sha256"] = sha(patch)
+            else:
+                record["omitted"] = "late snapshot"
+        except Exception as exc:
+            record["omitted"] = type(exc).__name__
+        if "sha256" in record or not (checkpoint / "working.patch").exists():
+            dump(checkpoint / "snapshot.json", record)
+
+
+def check_capture(record, minute):
+    """A captured patch needs one complete interval at or before the cutoff."""
+    start, end = record.get("start"), record.get("end")
+    if ("omitted" in record or type(start) not in (int, float) or type(end) not in (int, float)
+            or not 0 <= start <= end <= minute * 60):
+        raise ValueError("Late or invalid checkpoint capture")
+
+
+def read_checkpoint(folder, minute):
+    """Keep the captured bytes and their timing together."""
+    slot = folder / "snapshot.json"
+    record = read(slot) if slot.exists() else {"omitted": "unavailable"}
+    diff = folder / "working.patch"
+    if not diff.is_file():
+        if "sha256" in record:
+            raise ValueError("Missing checkpoint patch")
+        return None, record
+    if "sha256" not in record:
+        raise ValueError("Missing checkpoint receipt")
+    check_capture(record, minute)
+    raw = diff.read_bytes()
+    if sha(raw) != record["sha256"]:
+        raise ValueError("Changed checkpoint")
+    return raw, record
+
+
+def read_snapshot(folder, minute):
+    return read_checkpoint(folder, minute)[0]
+
+
+def submission_clock(receipt, cap):
+    """A completed call counts through the deadline, including a finish exactly at the cap."""
+    elapsed = receipt.get("elapsed_seconds")
+    if type(elapsed) not in (int, float) or not 0 < elapsed < float("inf"):
+        raise ValueError("Invalid build duration")
+    if receipt["status"] == "timeout" or elapsed > cap:
+        return "timeout", cap
+    return "completed", elapsed
+
+
+def execute(case, agent, cid, base, directory):
+    stop = threading.Event()
+    worker = None
+
+    def start(tick):
+        nonlocal worker
+        worker = threading.Thread(target=snapshot, args=(cid, base, directory, tick, stop), daemon=True)
+        worker.start()
+
+    try:
+        receipt, _ = call(agent, request(case), directory / "build", seconds=CAP, cid=cid, on_start=start)
+    finally:
+        stop.set()
+        if worker is not None and worker.ident is not None:
+            worker.join()
+    status = receipt["status"]
+    if status not in {"completed", "timeout"}:
+        raise Unavailable("Execution " + status)
+    if status == "completed" and receipt["observed_model"] != receipt["requested_model"]:
+        raise Unavailable("Execution model changed")
+    status, seconds = submission_clock(receipt, CAP)
+    patch = b"" if status == "timeout" else sandbox.capture(cid, base)
+    (directory / "submission.patch").write_bytes(patch)
+    submission = dict(status=status, seconds=seconds, sha256=sha(patch), receipt=receipt)
+    dump(directory / "submission.json", submission)
+    return submission
+
+
+@sandbox.worker_slot()
+def build(case, meta, directory):
+    if "queue_seconds" in meta:
+        dump(directory / "runner.json", dict(wait_seconds=meta["queue_seconds"]))
+    print(f"{directory.name} forecasting", flush=True)
+    question = sealed_question(case, meta, directory)
+    first = forecast(meta["agent"], question, directory / "initial")
+    check_initial_versions(meta, first)
+    print(f"{directory.name} sealed {first['remaining']} minutes, launching", flush=True)
+    with sandbox.machine(meta["image"]) as (cid, proof):
+        dump(directory / "sandbox.json", proof)
+        result = execute(question, meta["agent"], cid, proof["base"], directory)
+    print(f"{directory.name} {result['status']} after {result['seconds']}s", flush=True)
+
+
+def checkpoint_evidence(meta, folder, rows, minute, patch, sample=None, *, launch=False, create=False, outputs=None):
+    """Use one rendering for blind replays, recognition and receipt checks."""
+    version = meta.get("evidence_version", 1)
+    # Older AGY trials used the client's default deadline before we pinned it.
+    legacy_timeout = 180 if meta["system"].get("provider") == "antigravity-cli" else None
+    timeout = meta.get("mcp_timeout_seconds", legacy_timeout)
+    captured = (sample["start"], sample["end"]) if patch is not None and sample else None
+    text = prefix(rows, minute * 60, patch, version=version, launch=launch, client_timeout=timeout,
+                  captured=captured, outputs=outputs)
+    path = folder / "evidence.txt"
+    if create and not path.exists():
+        path.write_text(text)
+        return text
+    saved = path.read_text()
+    # Only verify older prompts with the historical rule. Never send them again.
+    if saved != text and timeout and version < 3 and not launch:
+        text = prefix(rows, minute * 60, patch, version=version)
+    if saved != text:
+        raise ValueError("Edited checkpoint evidence")
+    return text
+
+
+@sandbox.worker_slot(shared=True)
+def replays(case, meta, directory):
+    question = sealed_question(case, meta, directory)
+    submitted = read(directory / "submission.json")
+    rows = events(directory)
+    for minute, checkpoint in checkpoint_folders(directory, submitted["seconds"]):
+        checkpoint.mkdir(exist_ok=True)
+        patch, sample = read_checkpoint(checkpoint, minute)
+        outputs = {} if meta.get("evidence_version", 1) >= 5 else None
+        evidence = checkpoint_evidence(meta, checkpoint, rows, minute, patch, sample,
+                                       launch=True, create=True, outputs=outputs)
+        for arm in replay_arms(meta["key"], minute):
+            folder = checkpoint / arm
+            if not (folder / "forecast.json").exists():
+                estimate = forecast(meta["agent"], question, folder, minute,
+                                    evidence if arm == "progress" else "",
+                                    outputs=outputs if arm == "progress" else None)
+                print(f"{directory.name} at {minute}m with {arm}: {estimate['total']} total", flush=True)
+
+
+def run(case, agent: str, repeat: int, root: Path, *, defer=False,
+        queue_seconds=None, expected_key=None):
+    """Run or resume a trial, preserving failed attempts and completed submissions."""
+    meta = fingerprint(case, agent, repeat, queue_seconds)
+    if expected_key is not None and expected_key != meta["key"]:
+        raise ValueError(f"Trial configuration changed for {case.name} {agent}")
+    stem = f"{case.name}-{agent}-{repeat}-{meta['key'][:10]}"
+    slots = sorted(root.glob(stem + "-*"))
+    directory = slots[-1] if slots else None
+    if directory and (directory / "complete.json").exists():
+        return directory
+    if directory and not (directory / "submission.json").exists():
+        # Concurrent runs skew timings, so stop if the previous attempt may still be running.
+        if not (directory / "fault.json").exists():
+            raise RuntimeError(f"Unfinished trial at {directory}. Check its owner before retrying.")
+        directory = None
+    if directory is None:
+        directory = root / f"{stem}-{len(slots)+1:03d}"
+        directory.mkdir(mode=0o700, parents=True)
+        dump(directory / "trial.json", {**meta, "started": now()})
+        try:
+            build(case, meta, directory)
+        except Exception as exc:
+            dump(directory / "fault.json", dict(kind=type(exc).__name__, detail=str(exc)[:500], ended=now()))
+            raise
+    if not (directory / "verdict.json").exists():
+        grade(case, meta, directory)
+    if not defer:
+        replays(case, meta, directory)
+        dump(directory / "complete.json", dict(ended=now()))
+    return directory

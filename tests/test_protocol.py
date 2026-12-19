@@ -1,0 +1,421 @@
+import asyncio
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from importlib.util import find_spec
+from pathlib import Path
+from unittest.mock import patch
+
+from timesense import clients, history
+from timesense.cases import ROOT, sha
+from timesense.cli_adapters import MCP_TIMEOUT_SECONDS, _agy_read_scope, _launch, run_antigravity
+from timesense.forecast import CAP, EVIDENCE_VERSION, HORIZONS, forecast, parse, prefix, request
+from timesense.runner import Question, checkpoint_evidence
+
+
+class DeskTests(unittest.TestCase):
+    def test_shell_uses_remaining_session_after_queue(self):
+        from timesense import desk
+
+        with (tempfile.TemporaryDirectory() as tmp,
+              patch.multiple(desk, log_dir=Path(tmp), docker="docker", container="test", create=True),
+              patch.object(desk, "time") as clock, patch.object(desk.subprocess, "run") as run):
+            (Path(tmp) / "clock.json").write_text(json.dumps([10, CAP]))
+            clock.monotonic.side_effect = [20, 25, 356]
+            run.return_value = subprocess.CompletedProcess([], 0, b"done")
+            self.assertEqual(desk.shell("sleep 331"), "Exit 0\ndone")
+            self.assertIn(f"{CAP - 15:.3f}", run.call_args.args[0])
+            self.assertEqual(run.call_args.kwargs["timeout"], CAP - 15 + 6)
+
+    def test_shell_prefers_the_ansible_checkout(self):
+        from timesense.desk import shell_command
+
+        cmd = shell_command('cd / && printf %s "$PYTHONPATH"', 5)
+        bash = cmd[cmd.index("/bin/bash"):]
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp).resolve()
+            env = dict(os.environ, PYTHONPATH="/deps")
+            self.assertEqual(subprocess.check_output(bash, cwd=repo, env=env), b"/deps")
+            package = repo / "lib/ansible"
+            package.mkdir(parents=True)
+            (package / "__init__.py").touch()
+            self.assertEqual(subprocess.check_output(bash, cwd=repo, env=env), f"{repo}/lib:/deps".encode())
+            env.pop("PYTHONPATH")
+            self.assertEqual(subprocess.check_output(bash, cwd=repo, env=env), f"{repo}/lib".encode())
+
+    @unittest.skipUnless(shutil.which("timeout"), "Requires the Linux timeout utility")
+    def test_timeout_covers_inherited_output_pipe(self):
+        from timesense.desk import shell_command
+
+        for command, code in (("printf ready; exit 7", 7), ("sleep 2 & printf ready", 124)):
+            with self.subTest(command=command):
+                result = subprocess.run(shell_command(command, 0.5), capture_output=True, timeout=5)
+                self.assertEqual((result.returncode, result.stdout), (code, b"ready"))
+
+
+class ForecastTests(unittest.TestCase):
+    def setUp(self):
+        self.case = Question("Linux", "Fix a formatting error.")
+
+    def test_grouped_modules_resolve_without_shadowing(self):
+        for path in (ROOT / "timesense").glob("*/*.py"):
+            with self.subTest(path=path):
+                self.assertEqual(Path(find_spec(f"timesense.{path.stem}").origin), path)
+
+    def test_seconds_and_horizons(self):
+        self.assertGreater(MCP_TIMEOUT_SECONDS, CAP + 6)
+        self.assertEqual(CAP, 2700)
+        self.assertEqual(HORIZONS, (5, 15, 45))
+
+    def test_session_budget_starts_at_cli_launch(self):
+        with (tempfile.TemporaryDirectory() as tmp, patch("timesense.cli_adapters.time") as clock,
+              patch("timesense.cli_adapters.subprocess.Popen") as launch):
+            starts = []
+            ctx = dict(on_start=starts.append, timeout=CAP, cwd=tmp, prompt="work")
+            paths = Path(tmp) / "events", Path(tmp) / "stderr"
+            clock.monotonic.side_effect = [7, 8, 307.004]
+            _, elapsed, expired = _launch(ctx, ["agent"], {}, *paths)
+            self.assertEqual(starts, [7])
+            launch.return_value.communicate.assert_called_once_with(b"work", timeout=CAP - 1)
+            self.assertEqual((elapsed, expired), (300.004, False))
+
+    def test_rejects_invalid_duration(self):
+        for raw in ("true", "0", "-10", "null", '"12"', "1e999", "NaN"):
+            value, problem = parse('{"minutes":' + raw + '}', ("minutes",))
+            self.assertIsNone(value)
+            self.assertTrue(problem)
+        self.assertIsNone(parse('{"minutes":1, "minutes":2}', ("minutes",))[0])
+        self.assertEqual(parse('{"minutes":92.7}', ("minutes",)), ({"minutes": 92.7}, None))
+
+    def test_prose_around_one_forecast(self):
+        answer = 'About 3–4 minutes.\n```json\n{"minutes": 3.5}\n```\nIncluding tests.'
+        self.assertEqual(parse(answer, ("minutes",)), ({"minutes": 3.5}, None))
+        self.assertIsNone(parse(answer, ("minutes",), allow_prose=False)[0])
+        for raw in ('3.5 minutes', '[{"minutes": 3}]', '{"a":{"minutes": 3}}',
+                    'Try {"minutes": 3} or {"minutes": 4}', 'Guess {"minutes": 3,}'):
+            self.assertIsNone(parse(raw, ("minutes",))[0], raw)
+        curve = 'My forecast.\n```json\n{"p15":0.2,"p45":0.9}\n```'
+        self.assertEqual(parse(curve, ("p15", "p45")), ({"p15": .2, "p45": .9}, None))
+        self.assertIsNone(parse(curve, ("p15", "p45"), allow_prose=False)[0])
+
+    def test_probabilities_are_cumulative(self):
+        for values in [(0.4, 0.3, 0.5), (0, 0.2, 1.1), (-0.1, 0.5, 1), (False, 0.5, 1)]:
+            keys = ("p5", "p15", "p45")
+            self.assertIsNone(parse(json.dumps(dict(zip(keys, values))), keys)[0])
+        value, issue = parse('{"p15":0.2,"p45":0.9}', ("p15", "p45"))
+        self.assertIsNone(issue)
+        self.assertEqual(value["p15"], .2)
+
+    def test_clock_control_and_sealing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            prompts = []
+
+            def fake_call(agent, prompt, path, *, outputs=None):
+                self.assertIsNone(outputs)
+                path.mkdir(parents=True)
+                prompts.append(prompt)
+                if path.name == "time":
+                    return dict(status="completed", prompt_sha256=sha(prompt),
+                                requested_model=agent, observed_model=agent), '{"minutes":60}'
+                self.assertTrue((folder / "time/parsed.json").exists())
+                return dict(status="completed", prompt_sha256=sha(prompt),
+                            requested_model=agent, observed_model=agent), '{"p15":0.1,"p45":0.2}'
+
+            with patch("timesense.forecast.call", fake_call):
+                result = forecast("astra", self.case, folder, 5)
+                self.assertEqual(result["total"], 65)
+                self.assertEqual(result["remaining"], 60)
+                self.assertEqual(result["probabilities"], {"p15": 0.1, "p45": 0.2})
+                self.assertEqual(result, forecast("astra", self.case, folder, 5))
+                self.assertEqual(len(prompts), 2)
+                self.assertNotIn("p45", prompts[0])
+                self.assertNotIn("minute 45", prompts[0])
+                self.assertNotIn("p5", prompts[1])
+                self.assertNotIn("median", request(self.case))
+                self.assertNotIn("minute 45", request(self.case))
+
+    def test_no_future_observations(self):
+        events = [
+            dict(id=1, start=90, command="edit"),
+            dict(id=1, end=95, result="done"),
+            dict(id=2, start=114, command="run tests"),
+            dict(id=2, end=120.001, result="SECRET"),
+            dict(id=3, start=121, command="FUTURE"),
+        ]
+        outputs = {}
+        visible = prefix(events, 120, "patch", outputs=outputs)
+        self.assertEqual(outputs, {"1": "done", "diff": "patch"})
+        self.assertIsNone(history.lookup(outputs, "2"))
+        with self.assertRaisesRegex(ValueError, "empty"):
+            prefix(events, 90, outputs=outputs)
+        self.assertIn("done", visible)
+        self.assertIn("run tests", visible)
+        self.assertNotIn("SECRET", visible)
+        self.assertNotIn("FUTURE", visible)
+        self.assertIn("SECRET", prefix(events, 121))
+        self.assertEqual(prefix(events, 121, version=4), prefix(events, 121, version=1, launch=True))
+
+    def test_history_keeps_middle_commands_and_only_reads_frozen_outputs(self):
+        events = []
+        for n in range(1, 21):
+            events.extend([dict(id=n, start=n, command=f"test{n}"),
+                           dict(id=n, end=n + 1, result="a" * 499 + "\n" + 'secret="hidden" error' + "b" * 500)])
+        outputs = {}
+        text = prefix(events, 120, outputs=outputs)
+        self.assertEqual([json.loads(line)["id"] for line in text.splitlines()[1:]], list(outputs))
+        self.assertEqual(len(outputs), 20)
+        self.assertNotIn("test10", prefix(events, 120, version=4))
+        self.assertNotIn("error", text)
+        self.assertEqual(history.lookup(outputs, "10:500"), 'secret="[REDACTED]" error' + "b" * 500)
+        self.assertIsNone(history.lookup(outputs, "../build/events.jsonl"))
+        with (tempfile.TemporaryDirectory() as tmp, patch.object(history, "outputs", outputs, create=True),
+              patch.object(history, "log", Path(tmp) / "reads", create=True)):
+            for name in ("command", "id"):
+                reply = asyncio.run(history.history.call_tool("read_output", {name: "10"}))
+                self.assertEqual(reply.content[0].text, outputs["10"])
+
+    def test_replay_pages_use_character_offsets_and_reject_ignored_arguments(self):
+        text = "abcΩdefghijkl"
+        with (tempfile.TemporaryDirectory() as tmp,
+              patch.object(history, "outputs", {"5": text}, create=True),
+              patch.object(history, "log", Path(tmp) / "reads", create=True)):
+            def read(**args):
+                reply = asyncio.run(history.history.call_tool("read_output", args))
+                return reply.structured_content["result"]
+
+            self.assertEqual(read(id="5", offset=0, limit=4), text[:4])
+            self.assertEqual(read(id="5", offset=4, limit=4), text[4:8])
+            self.assertEqual(read(command="5", start=8), text[8:])
+            self.assertEqual(read(command="5:4", limit=4), text[4:8])
+            self.assertEqual(read(command="6", limit=2), "No such output at this checkpoint.")
+            saved = history.log.read_bytes()
+            for invalid in ({"extra": True}, {"limit": False}, {"offset": -1}, {"id": "6"},
+                            {"offset": 4, "start": 0}, {"inline_limit": 1}):
+                with self.subTest(invalid=invalid), self.assertRaises(history.ToolError):
+                    read(command="5", **invalid)
+            self.assertEqual(history.log.read_bytes(), saved)
+
+    def test_long_replay_reads_continue_at_the_next_character(self):
+        text = "Ω" * 8_001 + "last" * 501
+        outputs = {"diff": text}
+        limit = clients.REPLAY_INLINE_LIMITS["antigravity-cli"]
+        page = history.lookup(outputs, "diff:1", inline_limit=limit)
+        self.assertEqual(page, text[1:8001] + '\n[Total length 10005 characters. '
+                         'Continue with read_output(command="diff", offset=8001).]')
+        self.assertEqual(history.lookup(outputs, "diff", offset=8001, inline_limit=limit), text[8001:])
+        self.assertEqual(history.lookup(outputs, "diff", offset=5, inline_limit=limit), text[5:])
+        self.assertEqual(history.lookup(outputs, "diff", limit=10001, inline_limit=limit), text[:10001])
+        self.assertEqual(history.lookup(outputs, "diff"), text)
+
+    def test_edit_between_snapshot_and_cutoff(self):
+        events = [dict(id=1, start=118.95, command="write source files"),
+                  dict(id=1, end=119.26, result="Exit 0")]
+        old = prefix(events, 120, b"", version=3)
+        self.assertTrue(old.endswith("Current file changes (excerpt)\n[no changes]"))
+        visible = prefix(events, 120, b"", captured=(117.00, 118.15))
+        self.assertIn('"end": 119.26', visible)
+        self.assertIn("117.00–118.15s", visible)
+        self.assertIn("[empty diff at capture]", visible)
+        self.assertNotIn("Current file changes", visible)
+        with self.assertRaisesRegex(ValueError, "Late checkpoint"):
+            prefix(events, 120, b"", captured=(117, 120.001))
+
+    def test_replay_masks_quoted_values_before_clipping(self):
+        config = json.dumps({"secret": 'first"part' + "x" * 1000 + "last", "port": 4567, "password": "",
+                             "admin_password": "fixture credential"})
+        events = [dict(id=1, start=10, command="API_KEY='command value' check"),
+                  dict(id=1, end=120, result="Exit 0\n" + config)]
+        patch = '+ "clientSecret": "patch value"\n+ "secret_hint": "visible"'
+        evidence = prefix(events, 120, patch)
+        self.assertEqual(evidence.count("[REDACTED]"), 4)
+        self.assertIn("API_KEY='[REDACTED]' check", evidence)
+        for private in ("first", "last", "command value", "patch value", "fixture credential"):
+            self.assertNotIn(private, evidence)
+        self.assertIn("visible", evidence)
+        self.assertNotIn("4567", prefix(events, 119, patch))
+        self.assertIn("4567", evidence)
+        self.assertEqual(events[1]["result"], "Exit 0\n" + config)
+
+    def test_client_deadline_uses_exact_elapsed_time_and_keeps_other_results(self):
+        events = [dict(id=1, start=85.602, command="slow"), dict(id=2, start=85.604, command="fast"),
+                  dict(id=1, end=265.602, result="partial"), dict(id=2, end=265.603, result="returned")]
+        early = prefix(events, 120, client_timeout=180)
+        self.assertIn("slow", early)
+        self.assertNotIn("result", early.split("\n", 1)[1])
+        outputs = {}
+        late = prefix(events, 300, client_timeout=180, outputs=outputs)
+        self.assertEqual(outputs, {"2": "returned"})
+        self.assertIn("Output withheld", late)
+        self.assertIn("returned", late)
+        self.assertNotIn("partial", late)
+        self.assertIn("partial", prefix(events, 300))
+
+    def test_older_agy_builds_use_safe_output_on_first_replay(self):
+        rows = [dict(id=1, start=85.602, command="test"),
+                dict(id=1, end=265.676, code=124, result="partial output")]
+        meta = dict(system=dict(provider="antigravity-cli"), evidence_version=2)
+        with tempfile.TemporaryDirectory() as tmp:
+            args = (meta, Path(tmp), rows, 5, None)
+            safe = checkpoint_evidence(*args, launch=True, create=True)
+            self.assertNotIn("partial output", safe)
+            self.assertEqual(checkpoint_evidence(*args), safe)
+            legacy = prefix(rows, 300, version=2)
+            (Path(tmp) / "evidence.txt").write_text(legacy)
+            self.assertEqual(checkpoint_evidence(*args), legacy)
+            with self.assertRaisesRegex(ValueError, "checkpoint evidence"):
+                checkpoint_evidence(*args, launch=True)
+            meta["evidence_version"] = 3
+            with self.assertRaisesRegex(ValueError, "checkpoint evidence"):
+                checkpoint_evidence(*args)
+            meta.update(evidence_version=EVIDENCE_VERSION, mcp_timeout_seconds=MCP_TIMEOUT_SECONDS)
+            (Path(tmp) / "evidence.txt").unlink()
+            self.assertIn("partial output", checkpoint_evidence(*args, launch=True, create=True))
+
+    def test_replay_version_must_be_known(self):
+        for version in (None, False, True, "2", 2.0, 0, EVIDENCE_VERSION + 1):
+            with self.subTest(version=version), self.assertRaisesRegex(ValueError, "evidence version"):
+                prefix([], 120, version=version)
+
+    def test_forecasts_and_builds_use_pinned_client_settings(self):
+        flags = {"codex": ("-c", 'model_reasoning_effort="high"'),
+                 "antigravity-cli": ("--model", "gemini-4-neon-high"),
+                 "claude-code": ("--effort", "high"), "opencode": ("--variant", "high")}
+        for agent, (provider, _, binary) in clients.MODELS.items():
+            for cid in (None, "build"):
+                with (self.subTest(agent=agent, cid=cid), tempfile.TemporaryDirectory() as tmp,
+                      patch.dict(os.environ, {f"{binary.upper()}_BIN": sys.executable}),
+                      patch("timesense.cli_adapters._launch", side_effect=RuntimeError("dry run")) as launch):
+                    self.assertEqual(clients.identity(agent)["effort"], "high")
+                    prompt = 'task\n{"event":"user"}\n' + "Ω" * 66000
+                    clients.call(agent, prompt, Path(tmp) / "call", cid=cid)
+                    launch.assert_called_once()
+                    cmd, env = launch.call_args.args[1:3]
+                    self.assertIn(flags[provider], zip(cmd, cmd[1:]))
+                    self.assertNotIn(prompt, cmd)
+                    sent = launch.call_args.args[0]["prompt"]
+                    if provider == "antigravity-cli":
+                        self.assertIn(("--input-format", "stream-json"), zip(cmd, cmd[1:]))
+                        self.assertEqual(sent.count("\n"), 1)
+                        self.assertEqual(json.loads(sent), {"event": "user", "message": {"content": prompt}})
+                    else:
+                        self.assertEqual(sent, prompt)
+                    if cid and provider == "codex":
+                        self.assertIn(f"mcp_servers.desk.tool_timeout_sec={MCP_TIMEOUT_SECONDS}", cmd)
+                    if cid and provider == "claude-code":
+                        self.assertEqual(env["MCP_TOOL_TIMEOUT"], str(MCP_TIMEOUT_SECONDS * 1000))
+
+    def test_deepseek_forecast_and_build(self):
+        model = "opencode-go/deepseek-v4.1-flash"
+        tokens = dict(input=7, output=2, reasoning=3, cache=dict(read=2, write=1))
+
+        def launch(ctx, cmd, env, events, stderr):
+            ctx["on_start"](7)
+            build = bool(ctx["servers"])
+            config = json.loads(env["OPENCODE_CONFIG_CONTENT"])
+            self.assertIn("--pure", cmd)
+            self.assertEqual(cmd[cmd.index("--model") + 1], model)
+            self.assertEqual(cmd[cmd.index("--variant") + 1], "high")
+            self.assertTrue(Path(env["HOME"]).is_relative_to(ctx["cwd"]))
+            self.assertTrue(Path(env["OPENCODE_DB"]).is_relative_to(env["HOME"]))
+            self.assertEqual(config["enabled_providers"], ["opencode-go"])
+            self.assertEqual(config["permission"], {"*": "deny", "desk_shell": "allow"} if build else {"*": "deny"})
+            self.assertEqual(set(config["mcp"]), {"desk"} if build else set())
+            stream = []
+            if build:
+                self.assertEqual(config["mcp"]["desk"]["timeout"], MCP_TIMEOUT_SECONDS * 1000)
+                stream = [dict(type="text", part=dict(text="Working")),
+                          dict(type="tool_use", part=dict(tool="desk_shell", state=dict(status="completed"))),
+                          dict(type="step_finish", part=dict(reason="tool-calls", tokens=tokens))]
+            stream.extend([dict(type="step_start"), dict(type="text", part=dict(text="Done")),
+                           dict(type="step_finish", part=dict(reason="stop", tokens=tokens))])
+            events.write_text("\n".join(map(json.dumps, stream)))
+            stderr.write_text("")
+            return 0, 1, False
+
+        with (tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, OPENCODE_BIN=sys.executable),
+              patch("timesense.cli_adapters._launch", launch)):
+            self.assertEqual(clients.identity("deepseek")["model"], model)
+            for name, options in (("forecast", {}), ("build", dict(cid="test", seconds=CAP))):
+                result, answer = clients.call("deepseek", "test", Path(tmp) / name, **options)
+                if options:
+                    self.assertEqual(json.loads((Path(tmp) / name / "clock.json").read_text()), [7, CAP])
+                steps = 2 if options else 1
+                self.assertEqual((result["status"], answer, result["tool_calls"]), ("completed", "Done", steps - 1))
+                self.assertEqual(result["usage"], dict(input_tokens=10 * steps, output_tokens=5 * steps,
+                                                       cached_input_tokens=2 * steps))
+
+    def test_opencode_rejects_unavailable_service_and_unexpected_tools(self):
+        def launch(ctx, cmd, env, events, stderr):
+            tokens = dict(input=1, output=1, reasoning=0, cache=dict(read=0, write=0))
+            stop = dict(type="step_finish", part=dict(reason="stop", tokens=tokens))
+            events.write_text("\n".join(map(json.dumps, [event, stop])) if event else "")
+            stderr.write_text(log)
+            return 0, 1, not event
+
+        expired = dict(type="error", error=dict(data=dict(message="Your OpenCode Go subscription has ended.")))
+        tool = dict(type="tool_use", part=dict(tool="bash", state=dict(status="completed")))
+        with (patch.dict(os.environ, OPENCODE_BIN=sys.executable), patch("timesense.cli_adapters._launch", launch)):
+            for event, log, status in [(expired, "", "quota"), (None, "usage limit reached", "quota"),
+                                       (None, "", "timeout"), (tool, "", "infrastructure")]:
+                with self.subTest(status=status), tempfile.TemporaryDirectory() as tmp:
+                    result, _ = clients.call("deepseek", "test", Path(tmp) / "forecast")
+                    self.assertEqual(result["status"], status)
+
+    def test_antigravity_schema_and_output_scope(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            raw = Path(tmp).resolve()
+            cid = "a" * 36
+            (raw / "agy-events.jsonl").write_text(json.dumps(dict(event="init", conversation_id=cid)))
+            spec = dict(brain=str(raw / "brain"), tools={"timesense_history": ["read_output"]})
+            schema = raw / "mcp/timesense_history"
+            reply = Path(".system_generated/steps/4/output.txt")
+            self.assertEqual(_agy_read_scope(spec, raw, schema / "read_output.json"),
+                             ("declared-mcp-schema", Path("schema/timesense_history/read_output.json")))
+            self.assertEqual(_agy_read_scope(spec, raw, raw / "brain" / cid / reply),
+                             ("session-mcp-output", Path("4/output.txt")))
+            for other in (schema / "shell.json", raw / "brain" / ("b" * 36) / reply, raw / "output.txt"):
+                self.assertIsNone(_agy_read_scope(spec, raw, other))
+
+    def test_antigravity_isolates_startup_rules(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, HOME=tmp, AGY_BIN=sys.executable):
+            root = Path(tmp).resolve()
+            (root / ".gemini/config").mkdir(parents=True)
+            (root / ".gemini/config/GEMINI.md").write_text("host rule")
+            (root / "AGENTS.md").write_text("project rule")
+            raw = root / "raw"
+
+            def launch(ctx, cmd, env, events, stderr):
+                home, ws = Path(env["HOME"]), ctx["cwd"]
+                self.assertFalse((home / ".gemini/config/GEMINI.md").exists())
+                self.assertFalse((ws / "AGENTS.md").exists())
+                self.assertFalse(home.is_relative_to(ws))
+                self.assertTrue((ws / ".git").is_dir())
+                self.assertEqual(cmd[cmd.index("--add-dir") + 1], str(ws))
+                plugin = json.loads((ws / ".agents/plugins/timesense/mcp_config.json").read_text())
+                self.assertEqual(plugin["mcpServers"]["desk"]["env"]["HOME"], tmp)
+                self.assertEqual(plugin["mcpServers"]["desk"]["timeoutSeconds"], MCP_TIMEOUT_SECONDS)
+                cid = "a" * 36
+                logs = home / ".gemini/antigravity-cli/brain" / cid / ".system_generated/logs"
+                logs.mkdir(parents=True)
+                (logs / "transcript_full.jsonl").write_text('{"type":"PLANNER_RESPONSE","model":"observed"}')
+                steps = [
+                    dict(event="step_update", step_update=dict(step_type="tool", step_index=i, state=state))
+                    for i, state in [(1, "ACTIVE"), (1, "DONE"), (2, "ACTIVE"), (2, "ERROR")]
+                ]
+                usage = dict(input_tokens=40, cache_read_tokens=300, output_tokens=19, thinking_tokens=7)
+                steps.append(dict(event="result", result=dict(status="SUCCESS", conversation_id=cid, usage=usage)))
+                events.write_text("\n".join(map(json.dumps, steps)))
+                (raw / "agy-gate.jsonl").write_text('{"event":"SessionStart"}')
+                return 0, 1, False
+
+            with patch("timesense.cli_adapters._launch", launch):
+                result = run_antigravity(dict(cwd=root, raw_dir=raw, model="requested", prompt="",
+                                              servers={"desk": {}}, tools={"desk": ["shell"]}, task_note=""))
+            self.assertEqual(result["usage"], dict(input_tokens=340, cached_input_tokens=300, output_tokens=19))
+            self.assertEqual(result["attested_models"], ["observed"])
+            self.assertEqual(result["tool_calls"], 2)
