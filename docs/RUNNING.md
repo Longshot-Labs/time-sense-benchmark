@@ -1,6 +1,6 @@
 # Run Time Sense
 
-Time Sense uses SWE-bench Pro V2 for every live attempt. Install [uv](https://docs.astral.sh/uv/getting-started/installation/) and Docker. Use native x86-64 Linux for comparable timings. Each active container gets two CPUs and 4,608 MiB of memory. Emulation and overlapping builds can change elapsed times.
+Time Sense uses SWE-bench Pro V2 for every live attempt. Install [uv](https://docs.astral.sh/uv/getting-started/installation/), Git and Docker. Use native x86-64 Linux for comparable timings. Each active container gets two CPUs and 4,608 MiB of memory. Emulation and overlapping builds can change elapsed times.
 
 ## Prepare and check a ticket
 
@@ -18,11 +18,11 @@ The catalog is local. Fetch verifies the pinned upstream release. The control ch
 
 ## Run and export
 
-On a shared account, Time Sense uses `~/.timesense-worker.lock` to run one preparation, initial forecast, build or grade at a time across checkouts. Read-only checkpoint replays can run together. The build clock excludes lock waits. The schedule audit keeps the two-worker limit for the archived Harbor study.
+On a shared account, Time Sense uses `~/.timesense-worker.lock` to run one preparation, initial forecast, build or grade at a time across checkouts. Read-only checkpoint replays can run together. The build clock excludes lock waits.
 
-The worker receives the ticket without the initial forecast. The clock starts at CLI launch and stops at CLI exit. Checkpoints at minutes 1, 2 and 5 and the 45-minute limit include CLI startup and local builds or tests. Workspace preparation is excluded. Use a separate `--jobs DIR` for older runs.
+The worker receives the ticket without the initial forecast. The clock starts at CLI launch and stops at CLI exit. Checkpoints at minutes 1, 2 and 5 and the 50-minute limit include CLI startup and local builds or tests. Workspace preparation, offline forecasts and external grading are excluded.
 
-Choose one of the following signed-in configurations. A live pair uses your subscription for the initial forecasts, a fresh build and any replay forecasts. The runner never tops up an account.
+Choose a signed-in CLI below. A run uses your subscription for the initial forecasts, a fresh build and any replay forecasts. The runner never tops up an account.
 
 | Name | CLI | Requested model | Reasoning effort |
 | --- | --- | --- | --- |
@@ -49,7 +49,7 @@ The runner reuses controls when the image, grader and source match. Each jobs di
 
 ### Read the export
 
-`forecasts.csv` lists each estimate. `summary.json` groups results by agent. Only passing submissions with valid estimates enter the time error. Failures and timeouts miss all three deadlines. New verdicts identify the graded patch by SHA-256. Older runs without this hash remain readable.
+`forecasts.csv` lists each estimate. `summary.json` groups results by agent. Time error uses passing submissions with a valid estimate. A time forecast must contain one JSON object with a single positive, finite `minutes` number. The parser accepts surrounding prose. Invalid time estimates leave the error blank. The scorer substitutes 0.5 for missing probabilities. Failures and timeouts miss all three deadlines. New verdicts identify the graded patch by SHA-256. Older runs without this hash remain readable.
 
 Each forecast row repeats the build’s token counts. Count each build once. New runs include cache reads in input totals. For example, 40 fresh tokens and 300 cache reads give `build_input_tokens=340` and `build_cached_input_tokens=300`. Re-exporting older Neon runs preserves their original counts, which excluded cache reads from the input total.
 
@@ -71,6 +71,10 @@ Two columns help explain a miss after the run. Neither enters a forecast.
 
 Run `python -m timesense export --compare` on a completed set of ordinary runs. It reads the saved forecasts without calling a model. Use the same `--jobs` and `--repeats` each time you refresh the comparison.
 
+For a multi-machine run, assign each machine a stable number. Pass `--worker-id 1` to every run on the first machine, `--worker-id 2` on the second, and so on. Use the same number when resuming. It is part of the trial key and stays out of the prompts. Each machine runs one session at a time.
+
+For four workers and three repeats, combine the run directories and use `python -m timesense export --compare --workers 4 --repeats 1 2 3`. The comparison rejects overlapping calls on one machine, mixed use of worker IDs and more machines than declared. Without IDs, overlapping calls for the same model are rejected. The `schedule` field in `comparison.json` records the worker limit (default 1) and peak simultaneous builds.
+
 - `models.csv` matches agents by ticket and repeat. Common time scores use only attempts where every agent passed with a valid estimate. Each agent’s delivery score includes its failures and timeouts.
 - `updates.csv` compares **minutes left** on active runs. `remaining_progress_closer`, `remaining_clock_closer` and `remaining_tied` add up to `remaining_pairs`. A negative `remaining_progress_minus_clock` means progress reduced the mean absolute log₂ error. The older `progress_closer` and `control_closer` counts compare **total minutes** against the selected control. The two comparisons can favor different forecasts.
 - `comparison.json` includes the matched tickets, results by repository, shell time and pairwise differences. For the uncertainty in minutes left, see `groups → agent → marks → 1, 2 or 5 → remaining_gap → ci95`. Intervals require at least five distinct tickets.
@@ -89,13 +93,13 @@ The signed-in CLI runs in a temporary host directory. Native editing and network
 
 Initial and clock-only forecasts have no tools. In evidence version 5, progress forecasts see every command started by the cutoff, with short excerpts. Their only project tool, `read_output`, accepts a command ID for the complete recorded result or `diff` for the captured changes. It reads a masked copy frozen at that checkpoint. Pending commands and results withheld at a client deadline have no readable output. The original shell still records only the last 32,000 output bytes per command.
 
-Commands start in `/work/repo`. Each command can use the remaining session time, including any wait for its output pipe to close. The client timeout exceeds the session budget by 30 seconds. A detached job can keep running after the call returns. The session clock stops at CLI exit or the 45-minute cutoff.
+Commands start in `/work/repo`. Each command can use the remaining session time, including any wait for its output pipe to close. The client timeout exceeds the session budget by 30 seconds. A detached job can keep running after the call returns. The session clock stops at CLI exit or the 50-minute cutoff.
 
 Each checkout has one commit and no remotes. The launcher rejects dirty trees, verifier directories and environment variable names that suggest a credential. The host CLI needs its usual connection to the model provider. Its login stays outside the workspace.
 
 A fresh Git index captures edits and new files relative to the original commit. The agent’s shell disables core dumps to keep crash reports out of the diff. Time Sense rejects patches larger than 2 MiB before grading.
 
-If the build times out, the runner keeps the checkpoint snapshots and records an empty submission patch. A build that finishes exactly at 45 minutes still goes to the grader.
+If the CLI finishes exactly at 50 minutes, the submission counts. At timeout the runner freezes the workspace and grades the captured patch separately. A passing patch at timeout has `patch_passed=True`, `status=timeout` and no `verified_minutes`. It misses all delivery deadlines because the agent never submitted on time.
 
 ## Offline tests
 

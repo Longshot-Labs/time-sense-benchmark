@@ -27,15 +27,11 @@ REPO = "/work/repo"
 USER = "1000:1000"
 
 SKIP_GRADE = {name: ErrorPolicyOverride(should_grade=False)
-              for name in ("Unavailable", "BuildTimeout", "AgentFault")}
+              for name in ("Unavailable", "AgentFault")}
 VERIFIER_ERRORS = frozenset({
     "VerifierTimeoutError", "RewardFileNotFoundError", "RewardFileEmptyError",
     "VerifierOutputParseError", "AddTestsDirError", "DownloadVerifierDirError",
 })
-
-
-class BuildTimeout(RuntimeError):
-    """Signal Harbor to skip verification when the agent hits the session deadline."""
 
 
 class AgentFault(RuntimeError):
@@ -119,10 +115,32 @@ git -c core.fsmonitor=false diff --cached --binary --no-renames --no-ext-diff --
 
 
 def capture(cid, base):
-    raw = inside(cid, "bash", "-c", CAPTURE, "capture", base)
+    return checked_patch(inside(cid, "bash", "-c", CAPTURE, "capture", base))
+
+
+def checked_patch(raw):
     if len(raw) > LIMIT:
         raise ValueError("Patch exceeds 2 MiB")
     return raw
+
+
+def deadline_patch(cid, base):
+    """Freeze the workspace before detached commands can change the patch during collection."""
+    image = None
+    docker("pause", cid)
+    try:
+        try:
+            image = docker("commit", cid, timeout=LIFECYCLE_TIMEOUT).decode().strip()
+        finally:
+            docker("unpause", cid)
+        return checked_patch(docker(
+            "run", "--rm", "--network=none", "--user", USER, "--workdir", REPO,
+            "--cap-drop=ALL", "--security-opt=no-new-privileges", "--pids-limit", str(PIDS),
+            "--cpus", str(CPU), "--memory", f"{MEMORY}m", "--entrypoint", "/bin/bash",
+            image, "-c", CAPTURE, "capture", base, timeout=LIFECYCLE_TIMEOUT))
+    finally:
+        if image:
+            docker("image", "rm", image, timeout=LIFECYCLE_TIMEOUT)
 
 
 def _write(root: Path, relative: str, data: bytes, mode=0o644):
@@ -226,7 +244,7 @@ class Builder(BaseAgent):
             staged.write_bytes(patch)
             staged.chmod(0o644)
             await environment.upload_file(staged, "/logs/artifacts/submission.patch")
-        except (Unavailable, BuildTimeout):
+        except Unavailable:
             raise
         except Exception as exc:
             raise AgentFault(f"{type(exc).__name__}: {exc}") from exc
@@ -257,8 +275,6 @@ def trial(case, root: Path, agent: str, *, image=None, solution: bytes | None = 
     artifact = out / "artifacts/logs/artifacts/submission.patch"
     exc = result.exception_info
     if exc is not None:
-        if exc.exception_type == "BuildTimeout":
-            return b"", dict(passed=False, failed_at="timeout", stages={}, patch_sha256=sha(b""))
         if exc.exception_type == "Unavailable":
             raise Unavailable(exc.exception_message)
         if allow_ungraded and exc.exception_type in VERIFIER_ERRORS and artifact.is_file():

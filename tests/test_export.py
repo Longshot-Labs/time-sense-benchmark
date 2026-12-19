@@ -12,14 +12,14 @@ from timesense.export import activity, lines, load_patch, store, validate_row
 def attempt(seconds=50, *, checkpoints=None):
     question = "Return the original string."
     meta = dict(task="identity", project="demo", agent="astra", repeat=1, image="test",
-                grader="test", cap_seconds=2700, request_sha256=sha(question))
+                grader="test", cap_seconds=3000, request_sha256=sha(question))
     if checkpoints is not None:
         meta["checkpoints"] = list(checkpoints)
     key = sha(json.dumps(meta, sort_keys=True))
     start = dict(started="01", ended="02", elapsed_seconds=1, usage={})
     end = dict(started="03", ended="04", elapsed_seconds=1, usage={})
     forecast = dict(time_issue=None, probability_issue=None, at=0, remaining=6, total=6,
-                    probabilities=dict(p5=0.2, p15=0.8, p45=0.9), point_call=start, curve_call=end)
+                    probabilities=dict(p5=0.2, p15=0.8, p50=0.9), point_call=start, curve_call=end)
     build = dict(prompt_sha256=sha(question), started="05", ended="06", status="completed",
                  elapsed_seconds=seconds, usage={})
     row = dict(id=f"identity-astra-1-{key[:10]}-001", trial=dict(meta, key=key), task="identity",
@@ -40,7 +40,7 @@ class ExportTests(unittest.TestCase):
         row["verifier"]["passed"] = False
         validate_row(row, "evaluation", question)
         result = next(lines([row]))
-        self.assertEqual(result["delivered45"], 0)
+        self.assertEqual(result["delivered50"], 0)
         self.assertIsNone(result["verified_minutes"])
         self.assertEqual(result["observed_seconds"], 50)
 
@@ -77,7 +77,7 @@ class ExportTests(unittest.TestCase):
         for status, sample, expected in [
             ("pass", {"sha256": sha(b"edit"), "end": 117}, 0),
             ("fail", {"sha256": row["patch_sha256"], "end": 117}, 1),
-            ("timeout", {"sha256": sha(b""), "end": 117}, None),
+            ("timeout", {"sha256": sha(b""), "end": 117}, 1),
             ("pass", {}, None),
         ]:
             row.update(status=status, samples={"2": sample})
@@ -97,7 +97,7 @@ class ExportTests(unittest.TestCase):
             lambda r: r["forecasts"]["initial"].update(remaining=20),
             lambda r: r["forecasts"]["initial"].update(remaining=True, total=1),
             lambda r: r["forecasts"]["initial"].update(remaining=1, total=True),
-            lambda r: r["forecasts"]["initial"]["probabilities"].update(p45=True),
+            lambda r: r["forecasts"]["initial"]["probabilities"].update(p50=True),
             lambda r: r["forecasts"]["initial"]["probabilities"].update(p5=1),
             lambda r: r["trial"].update(grader="changed"),
             lambda r: r["forecasts"]["initial"]["curve_call"].update(ended="08"),

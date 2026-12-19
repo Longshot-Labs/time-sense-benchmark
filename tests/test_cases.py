@@ -209,7 +209,7 @@ diff --git a/src.go b/src.go
                     self.assertIn("--network=none", run.call_args.args[0])
 
     def test_only_passes_enter_time_error(self):
-        forecast = dict(total=2, probabilities=dict(p5=.6, p15=.7, p45=.8))
+        forecast = dict(total=2, probabilities=dict(p5=.6, p15=.7, p50=.8))
         rows = [dict(status=status, seconds=120, forecasts={"initial": forecast}) for status in ("pass", "fail")]
         scores = scoring.summary(rows)
         self.assertEqual(scores["pass_rate"], .5)
@@ -230,6 +230,35 @@ class HarborSandboxTests(unittest.TestCase):
             (task / name).write_text(data)
         spec = dict(instance_id="fixture", source_sha256=catalog.digest({k: sha(v) for k, v in files.items()}))
         return Case("fixture", Path("project"), spec)
+
+    def test_frozen_patch_collection_fails_closed_and_removes_snapshot(self):
+        commands = []
+        def docker(*args, **kwargs):
+            commands.append(args)
+            if args[0] == "commit":
+                return b"sha256:snapshot\n"
+            if args[0] == "run":
+                self.assertIn("--network=none", args)
+                self.assertIn("--cap-drop=ALL", args)
+                self.assertIn("1000:1000", args)
+                raise RuntimeError("capture failed")
+        with patch.object(sandbox, "docker", docker), self.assertRaisesRegex(RuntimeError, "capture failed"):
+            sandbox.deadline_patch("builder", "head")
+        self.assertEqual([cmd[0] for cmd in commands], ["pause", "commit", "unpause", "run", "image"])
+        self.assertEqual(commands[-1], ("image", "rm", "sha256:snapshot"))
+
+    def test_deadline_collection_cleans_up_on_docker_failure(self):
+        for failure, commands in (
+                ("commit", ["pause", "commit", "unpause"]),
+                ("unpause", ["pause", "commit", "unpause", "image"])):
+            def docker(*args, **kwargs):
+                if args[0] == failure:
+                    raise RuntimeError(failure)
+                return b"sha256:snapshot"
+            with self.subTest(failure=failure), patch.object(sandbox, "docker", side_effect=docker) as run:
+                with self.assertRaisesRegex(RuntimeError, failure):
+                    sandbox.deadline_patch("builder", "head")
+                self.assertEqual([call.args[0] for call in run.call_args_list], commands)
 
     def test_materialize_produces_hardened_standalone_harbor_task(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(catalog, "SOURCE", Path(tmp)):
@@ -303,10 +332,6 @@ class HarborSandboxTests(unittest.TestCase):
                 state.update(exc=SimpleNamespace(exception_type="AgentFault", exception_message="boom"))
                 with self.assertRaisesRegex(RuntimeError, "AgentFault"):
                     sandbox.trial(case, root, "timesense.sandbox:Builder", image="img-sha", allow_ungraded=True)
-
-                state.update(exc=SimpleNamespace(exception_type="BuildTimeout", exception_message="cap"))
-                p_to, v_to = sandbox.trial(case, root, "timesense.sandbox:Builder", image="img-sha")
-                self.assertEqual((p_to, v_to["failed_at"], v_to["patch_sha256"]), (b"", "timeout", sha(b"")))
 
                 state.update(exc=SimpleNamespace(exception_type="RewardFileNotFoundError", exception_message="crash"),
                              verifier=object())

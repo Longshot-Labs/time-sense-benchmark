@@ -11,9 +11,9 @@ from pathlib import Path
 from mcp.server.mcpserver import MCPServer
 
 if __package__:
-    from .queue_gate import wait_for_slot
+    from .queue_gate import mask_budget, wait_for_slot
 else:
-    from queue_gate import wait_for_slot
+    from queue_gate import mask_budget, wait_for_slot
 
 desk = MCPServer("desk")
 MAX_OUTPUT = 32000
@@ -89,7 +89,7 @@ def shell(command: str) -> str:
         code, output = 124, "The shell timed out."
     except OSError:
         code, output = 126, "Shell command could not start. Check command length."
-    result = f"Exit {code}\n{notice}{output}"
+    result = f"Exit {code}\n{notice}{mask_budget(output)}"
     record(id=key, end=time.monotonic() - origin, code=code, result=result)
     return result
 

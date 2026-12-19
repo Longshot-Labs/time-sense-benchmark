@@ -35,7 +35,22 @@ class TimingTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "simultaneous"):
             check_schedule([a, b, c], workers=2)
         with self.assertRaisesRegex(ValueError, "Overlapping"):
-            check_schedule([a, example("astra", "10", "11")])
+            check_schedule([a, example("astra", "10", "11")], workers=4)
+        with self.assertRaisesRegex(ValueError, "positive worker count"):
+            check_schedule([a], workers=0)
+
+    def test_concurrent_calls_require_distinct_worker_ids_on_every_trial(self):
+        a = dict(example("neon", "02", "04"), trial={"worker_id": 1})
+        b = dict(example("neon", "02", "04"), trial={"worker_id": 2})
+        self.assertEqual(check_schedule([a, b], workers=2), 2)
+        with self.assertRaisesRegex(ValueError, "More worker IDs"):
+            check_schedule([a, b])
+        for meta in ({}, {"worker_id": 0}, {"worker_id": True}, {"worker_id": "2"}):
+            with self.subTest(meta=meta), self.assertRaisesRegex(ValueError, "worker ID"):
+                check_schedule([a, dict(b, trial=meta)], workers=2)
+        for name in ("sol", "neon"):
+            with self.assertRaisesRegex(ValueError, "Overlapping"):
+                check_schedule([a, dict(b, agent=name, trial=a["trial"])], workers=2)
 
     def test_harbor_trials_enforce_one_worker_by_default(self):
         rows = [dict(example(agent, "02", "04"), trial={"engine": "harbor"})

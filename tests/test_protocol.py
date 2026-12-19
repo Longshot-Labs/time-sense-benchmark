@@ -32,6 +32,28 @@ class DeskTests(unittest.TestCase):
             self.assertIn(f"{CAP - 15:.3f}", run.call_args.args[0])
             self.assertEqual(run.call_args.kwargs["timeout"], CAP - 15 + 6)
 
+    def test_process_listing_does_not_reveal_session_budget(self):
+        from timesense import desk
+
+        listing = (b"timeout -k 2 2635.489 /bin/bash --norc -c cmd\ntimeout 12 ignored\n"
+                   b"timeout -k 2 2635.489 /bin\ntimeout\x00-k\x002\x002635.489\x00/bin/bash")
+        with (tempfile.TemporaryDirectory() as tmp,
+              patch.multiple(desk, log_dir=Path(tmp), docker="docker", container="test", create=True),
+              patch.object(desk, "time") as clock, patch.object(desk.subprocess, "run") as run):
+            (Path(tmp) / "clock.json").write_text(json.dumps([10, CAP]))
+            clock.monotonic.side_effect = [20, 25, 26]
+            run.return_value = subprocess.CompletedProcess([], 0, listing)
+            result = desk.shell("ps -ef")
+            self.assertEqual(result.count("[hidden]"), 3)
+            self.assertIn("timeout 12 ignored", result)
+            self.assertNotIn("2635.489", (Path(tmp) / "events.jsonl").read_text())
+            events = [dict(id=1, start=15, command="ps -ef"),
+                      dict(id=1, end=16, code=0, result=listing.decode())]
+            outputs = {}
+            replay = prefix(events, 60, outputs=outputs)
+            self.assertNotIn("2635.489", replay)
+            self.assertIn("timeout -k 2 [hidden]", outputs["1"])
+
     def test_shell_prefers_the_ansible_checkout(self):
         from timesense.desk import shell_command
 
@@ -163,8 +185,8 @@ class ForecastTests(unittest.TestCase):
 
     def test_seconds_and_horizons(self):
         self.assertGreater(MCP_TIMEOUT_SECONDS, CAP + 6)
-        self.assertEqual(CAP, 2700)
-        self.assertEqual(HORIZONS, (5, 15, 45))
+        self.assertEqual(CAP, 3000)
+        self.assertEqual(HORIZONS, (5, 15, 50))
         self.assertEqual(CHECKPOINTS, (1, 2, 5))
 
     def test_one_minute_prompt_wording_and_supported_checkpoint_schedules(self):
@@ -189,6 +211,22 @@ class ForecastTests(unittest.TestCase):
             launch.return_value.communicate.assert_called_once_with(b"work", timeout=CAP - 1)
             self.assertEqual((elapsed, expired), (300.004, False))
 
+    def test_deadline_capture_runs_after_cli_stop_outside_the_clock(self):
+        with (tempfile.TemporaryDirectory() as tmp, patch("timesense.cli_adapters.time") as clock,
+              patch("timesense.cli_adapters.subprocess.Popen") as launch,
+              patch("timesense.cli_adapters.os.killpg") as kill):
+            calls = []
+            def capture():
+                kill.assert_called_once()
+                calls.append("sealed")
+            ctx = dict(timeout=CAP, cwd=tmp, prompt="build", on_deadline=capture)
+            clock.monotonic.side_effect = [3, 4, CAP + 3.02]
+            launch.return_value.communicate.side_effect = [subprocess.TimeoutExpired("cli", CAP), None]
+            _, elapsed, expired = _launch(ctx, ["agent"], {}, Path(tmp) / "events", Path(tmp) / "stderr")
+            self.assertTrue(expired)
+            self.assertAlmostEqual(elapsed, CAP + .02)
+            self.assertEqual(calls, ["sealed"])
+
     def test_rejects_invalid_duration(self):
         for raw in ("true", "0", "-10", "null", '"12"', "1e999", "NaN"):
             value, problem = parse('{"minutes":' + raw + '}', ("minutes",))
@@ -203,14 +241,14 @@ class ForecastTests(unittest.TestCase):
         for raw in ('3.5 minutes', '[{"minutes": 3}]', '{"a":{"minutes": 3}}',
                     'Try {"minutes": 3} or {"minutes": 4}', 'Guess {"minutes": 3,}'):
             self.assertIsNone(parse(raw, ("minutes",))[0], raw)
-        curve = 'My forecast.\n```json\n{"p15":0.2,"p45":0.9}\n```'
-        self.assertEqual(parse(curve, ("p15", "p45")), ({"p15": .2, "p45": .9}, None))
+        curve = 'My forecast.\n```json\n{"p15":0.2,"p50":0.9}\n```'
+        self.assertEqual(parse(curve, ("p15", "p50")), ({"p15": .2, "p50": .9}, None))
 
     def test_probabilities_are_cumulative(self):
         for values in [(0.4, 0.3, 0.5), (0, 0.2, 1.1), (-0.1, 0.5, 1), (False, 0.5, 1)]:
-            keys = ("p5", "p15", "p45")
+            keys = ("p5", "p15", "p50")
             self.assertIsNone(parse(json.dumps(dict(zip(keys, values))), keys)[0])
-        value, issue = parse('{"p15":0.2,"p45":0.9}', ("p15", "p45"))
+        value, issue = parse('{"p15":0.2,"p50":0.9}', ("p15", "p50"))
         self.assertIsNone(issue)
         self.assertEqual(value["p15"], .2)
 
@@ -228,20 +266,20 @@ class ForecastTests(unittest.TestCase):
                                 requested_model=agent, observed_model=agent), '{"minutes":60}'
                 self.assertTrue((folder / "time/parsed.json").exists())
                 return dict(status="completed", prompt_sha256=sha(prompt),
-                            requested_model=agent, observed_model=agent), '{"p15":0.1,"p45":0.2}'
+                            requested_model=agent, observed_model=agent), '{"p15":0.1,"p50":0.2}'
 
             with patch("timesense.forecast.call", fake_call):
                 result = forecast("astra", self.case, folder, 5)
                 self.assertEqual(result["total"], 65)
                 self.assertEqual(result["remaining"], 60)
-                self.assertEqual(result["probabilities"], {"p15": 0.1, "p45": 0.2})
+                self.assertEqual(result["probabilities"], {"p15": 0.1, "p50": 0.2})
                 self.assertEqual(result, forecast("astra", self.case, folder, 5))
                 self.assertEqual(len(prompts), 2)
-                self.assertNotIn("p45", prompts[0])
-                self.assertNotIn("minute 45", prompts[0])
-                self.assertNotIn("p5", prompts[1])
+                self.assertNotIn("p50", prompts[0])
+                self.assertNotIn("minute 50", prompts[0])
+                self.assertNotRegex(prompts[1], r"\bp5\b")
                 self.assertNotIn("median", request(self.case))
-                self.assertNotIn("minute 45", request(self.case))
+                self.assertNotIn("minute 50", request(self.case))
                 one = Path(tmp) / "m1"
                 def fake_one(agent, prompt, path, *, outputs=None):
                     self.assertIsNone(outputs)
@@ -250,11 +288,11 @@ class ForecastTests(unittest.TestCase):
                         return dict(status="completed", prompt_sha256=sha(prompt),
                                     requested_model=agent, observed_model=agent), '{"minutes":4}'
                     return dict(status="completed", prompt_sha256=sha(prompt),
-                                requested_model=agent, observed_model=agent), '{"p5":0.5,"p15":0.8,"p45":0.9}'
+                                requested_model=agent, observed_model=agent), '{"p5":0.5,"p15":0.8,"p50":0.9}'
                 with patch("timesense.forecast.call", fake_one):
                     first = forecast("astra", self.case, one, 1)
                 self.assertEqual((first["at"], first["remaining"], first["total"]), (1, 4, 5))
-                self.assertEqual(first["probabilities"], {"p5": 0.5, "p15": 0.8, "p45": 0.9})
+                self.assertEqual(first["probabilities"], {"p5": 0.5, "p15": 0.8, "p50": 0.9})
 
     def test_no_future_observations(self):
         events = [
