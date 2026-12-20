@@ -15,7 +15,7 @@ from .forecast import (CAP, HORIZONS, TIME, clip, context, forecast_attempt, par
 from .grade import required
 from .queue_gate import notice
 from .runner import (checkpoint_evidence, checkpoint_folders, cli_version_matches, events, read,
-                     read_checkpoint, read_snapshot as snapshot, sealed_question, submission_clock, trial_key)
+                     read_checkpoint, sealed_question, submission_clock, trial_key)
 
 ANSI = re.compile(r"\033\[[0-9;]*[A-Za-z]")
 COUNTS = re.compile(
@@ -53,7 +53,7 @@ def recheck(case, directory, *, checkpoints=False, final=False):
         candidates.append((directory, patch))
     if checkpoints:
         for minute, path in checkpoint_folders(directory, submission["seconds"], trial_checkpoints(trial)):
-            data = snapshot(path, minute)
+            data = read_checkpoint(path, minute)[0]
             if data is not None:
                 candidates.append((path, data))
     for folder, data in candidates:
@@ -62,7 +62,7 @@ def recheck(case, directory, *, checkpoints=False, final=False):
             require(read(target)["patch_sha256"] == sha(data), "Regrade and patch differ")
             continue
         grade = sandbox.verify(case, data, trial["image"])
-        dump(target, dict(**grade, patch_sha256=sha(data)))
+        dump(target, grade)
 
 
 def check_verdict(case, verdict):

@@ -5,8 +5,8 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from timesense.cases import dump, sha
-from timesense.receipts import snapshot
-from timesense.runner import grade, read
+from timesense.receipts import proof_path, recheck
+from timesense.runner import grade, read, read_checkpoint
 
 
 class ReceiptTests(unittest.TestCase):
@@ -21,20 +21,20 @@ class ReceiptTests(unittest.TestCase):
         diff.write_bytes(b"live")
         record = {"start": 119.5, "end": 120.0, "sha256": sha(b"live")}
         dump(self.folder / "snapshot.json", record)
-        self.assertEqual(snapshot(self.folder, 2), b"live")
+        self.assertEqual(read_checkpoint(self.folder, 2)[0], b"live")
         diff.unlink()
         with self.assertRaisesRegex(ValueError, "Missing checkpoint patch"):
-            snapshot(self.folder, 2)
+            read_checkpoint(self.folder, 2)
         (self.folder / "snapshot.json").unlink()
         diff.write_bytes(b"future")
         with self.assertRaisesRegex(ValueError, "Missing checkpoint receipt"):
-            snapshot(self.folder, 2)
+            read_checkpoint(self.folder, 2)
         dump(self.folder / "snapshot.json", record)
         with self.assertRaisesRegex(ValueError, "Changed"):
-            snapshot(self.folder, 2)
+            read_checkpoint(self.folder, 2)
         dump(self.folder / "snapshot.json", dict(record, end=120.001))
         with self.assertRaisesRegex(ValueError, "Late"):
-            snapshot(self.folder, 2)
+            read_checkpoint(self.folder, 2)
 
     def test_checkpoint_keeps_last_timely_capture(self):
         from timesense import runner
@@ -48,7 +48,7 @@ class ReceiptTests(unittest.TestCase):
                       patch.object(runner.sandbox, "capture", side_effect=[b"early", b"refresh"])):
                     runner.snapshot("cid", "base", self.folder, 0, SimpleNamespace(wait=waits.append))
                     self.assertEqual(waits, [start_lead, refresh_lead - (start_lead + 1)])
-                    self.assertEqual(snapshot(self.folder / f"m{minute}", minute), expected)
+                    self.assertEqual(read_checkpoint(self.folder / f"m{minute}", minute)[0], expected)
 
     def test_recover_exact_patch_with_no_new_execution(self):
         raw = b"submitted patch"
@@ -98,3 +98,14 @@ class ReceiptTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "configuration changed"):
                 run(self.case, "astra", 1, self.folder, expected_key="x")
             build.assert_not_called()
+
+    def test_recheck_saves_verified_grade_with_existing_patch_sha(self):
+        raw = b"submitted patch"
+        (self.folder / "submission.patch").write_bytes(raw)
+        dump(self.folder / "submission.json", dict(status="completed", seconds=10, sha256=sha(raw)))
+        dump(self.folder / "trial.json", dict(task=self.case.name, image="local", grader=self.case.grader_digest))
+        verdict = dict(passed=True, failed_at=None, patch_sha256=sha(raw))
+        with (patch("timesense.sandbox.image_id", return_value="local"),
+              patch("timesense.sandbox.verify", return_value=verdict)):
+            recheck(self.case, self.folder, final=True)
+        self.assertEqual(read(proof_path(self.folder, self.case)), verdict)

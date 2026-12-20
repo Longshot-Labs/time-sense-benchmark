@@ -27,7 +27,7 @@ REPO = "/work/repo"
 USER = "1000:1000"
 
 SKIP_GRADE = {name: ErrorPolicyOverride(should_grade=False)
-              for name in ("Unavailable", "AgentFault")}
+              for name in ("Unavailable", "AgentFault", "AgentTimeoutError")}
 VERIFIER_ERRORS = frozenset({
     "VerifierTimeoutError", "RewardFileNotFoundError", "RewardFileEmptyError",
     "VerifierOutputParseError", "AddTestsDirError", "DownloadVerifierDirError",
@@ -39,10 +39,10 @@ class AgentFault(RuntimeError):
 
 
 @contextmanager
-def worker_slot(*, shared=False):
-    """Serialize builds and grading across checkouts. Only replays may overlap."""
+def worker_slot():
+    """Serialize trials, grading and replays across checkouts."""
     with (Path.home() / ".timesense-worker.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
+        fcntl.flock(lock, fcntl.LOCK_EX)
         yield
 
 
@@ -101,30 +101,34 @@ def attest(cid, image):
     return proof
 
 
-# A private, temporary index captures staged, unstaged, committed and new files
-# relative to the original tree. The contestant's own Git index is untouched.
-CAPTURE = r"""
+# An isolated temporary Git dir captures staged, unstaged, committed and new files
+# relative to the base commit without reading repo, global or XDG Git config.
+CAPTURE = rf"""
 set -eu
-index=$(mktemp -d)
-trap 'rm -rf "$index"' EXIT
-export GIT_INDEX_FILE="$index/index"
-git -c core.fsmonitor=false read-tree "$1"
-git -c core.fsmonitor=false -c core.hooksPath=/dev/null add -A
-git -c core.fsmonitor=false diff --cached --binary --no-renames --no-ext-diff --no-textconv "$1" --
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+mkdir -p "$tmp/git/refs" "$tmp/git/objects"
+printf 'ref: refs/heads/main\n' > "$tmp/git/HEAD"
+if [ -f .git/info/exclude ]; then
+    mkdir "$tmp/git/info"
+    ln -s "$PWD/.git/info/exclude" "$tmp/git/info/exclude"
+fi
+export HOME="$tmp" XDG_CONFIG_HOME="$tmp" GIT_DIR="$tmp/git" GIT_WORK_TREE="$PWD"
+export GIT_ALTERNATE_OBJECT_DIRECTORIES="$PWD/.git/objects"
+export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+git read-tree "$1"
+git add -A
+git diff --cached --binary --no-renames --no-ext-diff --no-textconv "$1" -- | head -c {LIMIT + 1}
+rc=${{PIPESTATUS[0]}}
+[ "$rc" -eq 0 ] || [ "$rc" -eq 141 ]
 """
 
 
 def capture(cid, base):
-    return checked_patch(inside(cid, "bash", "-c", CAPTURE, "capture", base))
+    return inside(cid, "bash", "-c", CAPTURE, "capture", base)
 
 
-def checked_patch(raw):
-    if len(raw) > LIMIT:
-        raise ValueError("Patch exceeds 2 MiB")
-    return raw
-
-
-def deadline_patch(cid, base):
+def freeze(cid, base):
     """Freeze the workspace before detached commands can change the patch during collection."""
     image = None
     docker("pause", cid)
@@ -133,14 +137,17 @@ def deadline_patch(cid, base):
             image = docker("commit", cid, timeout=LIFECYCLE_TIMEOUT).decode().strip()
         finally:
             docker("unpause", cid)
-        return checked_patch(docker(
+        return docker(
             "run", "--rm", "--network=none", "--user", USER, "--workdir", REPO,
             "--cap-drop=ALL", "--security-opt=no-new-privileges", "--pids-limit", str(PIDS),
             "--cpus", str(CPU), "--memory", f"{MEMORY}m", "--entrypoint", "/bin/bash",
-            image, "-c", CAPTURE, "capture", base, timeout=LIFECYCLE_TIMEOUT))
+            image, "-c", CAPTURE, "capture", base, timeout=LIFECYCLE_TIMEOUT)
     finally:
         if image:
-            docker("image", "rm", image, timeout=LIFECYCLE_TIMEOUT)
+            try:
+                docker("image", "rm", image, timeout=LIFECYCLE_TIMEOUT)
+            except RuntimeError:
+                pass
 
 
 def _write(root: Path, relative: str, data: bytes, mode=0o644):
@@ -173,7 +180,8 @@ def materialize(case, path: Path, *, solution: bytes | None = None, collect=True
         'schema_version = "1.4"',
         "",
         "[agent]",
-        f"timeout_sec = {CAP + 120}",
+        # Leave headroom for attestation plus freeze (commit, capture, cleanup) after the cap.
+        f"timeout_sec = {CAP + 4 * LIFECYCLE_TIMEOUT}",
         'user = "1000"',
         "",
         "[environment]",

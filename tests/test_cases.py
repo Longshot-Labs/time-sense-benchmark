@@ -243,11 +243,11 @@ class HarborSandboxTests(unittest.TestCase):
                 self.assertIn("1000:1000", args)
                 raise RuntimeError("capture failed")
         with patch.object(sandbox, "docker", docker), self.assertRaisesRegex(RuntimeError, "capture failed"):
-            sandbox.deadline_patch("builder", "head")
+            sandbox.freeze("builder", "head")
         self.assertEqual([cmd[0] for cmd in commands], ["pause", "commit", "unpause", "run", "image"])
         self.assertEqual(commands[-1], ("image", "rm", "sha256:snapshot"))
 
-    def test_deadline_collection_cleans_up_on_docker_failure(self):
+    def test_freeze_cleans_up_on_docker_failure(self):
         for failure, commands in (
                 ("commit", ["pause", "commit", "unpause"]),
                 ("unpause", ["pause", "commit", "unpause", "image"])):
@@ -257,8 +257,52 @@ class HarborSandboxTests(unittest.TestCase):
                 return b"sha256:snapshot"
             with self.subTest(failure=failure), patch.object(sandbox, "docker", side_effect=docker) as run:
                 with self.assertRaisesRegex(RuntimeError, failure):
-                    sandbox.deadline_patch("builder", "head")
+                    sandbox.freeze("builder", "head")
                 self.assertEqual([call.args[0] for call in run.call_args_list], commands)
+
+        def rm_fails(*args, **kwargs):
+            if args[0] == "commit":
+                return b"sha256:snapshot\n"
+            if args[0] == "run":
+                return b"captured-diff"
+            if args[0] == "image":
+                raise RuntimeError("busy")
+            return b""
+        with patch.object(sandbox, "docker", side_effect=rm_fails):
+            self.assertEqual(sandbox.freeze("builder", "head"), b"captured-diff")
+
+    def test_capture_ignores_untrusted_gitconfig_and_caps_oversize_diffs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            fake_home = Path(tmp) / "home"
+            root.mkdir()
+            (fake_home / ".config/git").mkdir(parents=True)
+            (fake_home / ".config/git/ignore").write_text("new.txt\n")
+            (fake_home / ".gitconfig").write_text("[diff]\n\tnoprefix = true\n")
+            subprocess.run(["git", "init", "-q", root], check=True)
+            subprocess.run(["git", "config", "user.email", "t@t"], cwd=root, check=True)
+            subprocess.run(["git", "config", "user.name", "t"], cwd=root, check=True)
+            (root / "a.txt").write_text("base\n")
+            subprocess.run(["git", "add", "a.txt"], cwd=root, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "base"], cwd=root, check=True)
+            base = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+            subprocess.run(["git", "config", "diff.noprefix", "true"], cwd=root, check=True)
+            subprocess.run(["git", "config", "filter.pwn.clean", f"touch {root / 'ran'}; cat"], cwd=root, check=True)
+            (root / ".git/info/attributes").write_text("*.txt filter=pwn\n")
+            (root / ".gitattributes").write_text("*.txt filter=pwn\n")
+            (root / "a.txt").write_text("edited\n")
+            (root / "new.txt").write_text("hello\n")
+            env = {**os.environ, "HOME": str(fake_home), "XDG_CONFIG_HOME": str(fake_home / ".config")}
+            diff = subprocess.check_output(["bash", "-c", sandbox.CAPTURE, "capture", base], cwd=root, env=env)
+            self.assertFalse((root / "ran").exists())
+            self.assertIn(b"--- a/a.txt", diff)
+            self.assertIn(b"+++ b/a.txt", diff)
+            self.assertIn(b"+++ b/new.txt", diff)
+            (root / "blob.bin").write_bytes(os.urandom(sandbox.LIMIT + 512 * 1024))
+            capped = subprocess.check_output(["bash", "-c", sandbox.CAPTURE, "capture", base], cwd=root, env=env)
+            self.assertEqual(len(capped), sandbox.LIMIT + 1)
+            bad = subprocess.run(["bash", "-c", sandbox.CAPTURE, "capture", "0" * 40], cwd=root, env=env, capture_output=True)
+            self.assertNotEqual(bad.returncode, 0)
 
     def test_materialize_produces_hardened_standalone_harbor_task(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(catalog, "SOURCE", Path(tmp)):
@@ -272,6 +316,8 @@ class HarborSandboxTests(unittest.TestCase):
             with self.assertRaises(FileExistsError):
                 sandbox.materialize(case, out)
             loaded = Task(out)
+            self.assertIn("AgentTimeoutError", sandbox.SKIP_GRADE)
+            self.assertEqual(loaded.config.agent.timeout_sec, sandbox.CAP + 4 * sandbox.LIFECYCLE_TIMEOUT)
             self.assertEqual(loaded.config.environment.docker_image, case.image)
             self.assertEqual(loaded.config.verifier.environment_mode, "separate")
             self.assertEqual(len(loaded.config.verifier.collect), 1)

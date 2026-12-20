@@ -211,21 +211,28 @@ class ForecastTests(unittest.TestCase):
             launch.return_value.communicate.assert_called_once_with(b"work", timeout=CAP - 1)
             self.assertEqual((elapsed, expired), (300.004, False))
 
-    def test_deadline_capture_runs_after_cli_stop_outside_the_clock(self):
-        with (tempfile.TemporaryDirectory() as tmp, patch("timesense.cli_adapters.time") as clock,
-              patch("timesense.cli_adapters.subprocess.Popen") as launch,
-              patch("timesense.cli_adapters.os.killpg") as kill):
-            calls = []
-            def capture():
-                kill.assert_called_once()
-                calls.append("sealed")
-            ctx = dict(timeout=CAP, cwd=tmp, prompt="build", on_deadline=capture)
-            clock.monotonic.side_effect = [3, 4, CAP + 3.02]
-            launch.return_value.communicate.side_effect = [subprocess.TimeoutExpired("cli", CAP), None]
-            _, elapsed, expired = _launch(ctx, ["agent"], {}, Path(tmp) / "events", Path(tmp) / "stderr")
-            self.assertTrue(expired)
-            self.assertAlmostEqual(elapsed, CAP + .02)
-            self.assertEqual(calls, ["sealed"])
+    def test_stop_capture_runs_after_cli_exit_outside_the_clock(self):
+        for timed_out, rc, side_effect, expect_called in (
+                (True, -9, [subprocess.TimeoutExpired("cli", CAP), None], True),
+                (False, 0, [(b"", b"")], True),
+                (False, 1, [(b"", b"")], False)):
+            with (self.subTest(timed_out=timed_out, rc=rc), tempfile.TemporaryDirectory() as tmp,
+                  patch("timesense.cli_adapters.time") as clock,
+                  patch("timesense.cli_adapters.subprocess.Popen") as launch,
+                  patch("timesense.cli_adapters.os.killpg") as kill):
+                calls = []
+                def capture():
+                    if timed_out:
+                        kill.assert_called_once()
+                    calls.append("sealed")
+                ctx = dict(timeout=CAP, cwd=tmp, prompt="build", on_stop=capture)
+                clock.monotonic.side_effect = [3, 4, CAP + 3.02 if timed_out else 15.0]
+                launch.return_value.returncode = rc
+                launch.return_value.communicate.side_effect = side_effect
+                _, elapsed, expired = _launch(ctx, ["agent"], {}, Path(tmp) / "events", Path(tmp) / "stderr")
+                self.assertEqual(expired, timed_out)
+                self.assertAlmostEqual(elapsed, CAP + .02 if timed_out else 12.0)
+                self.assertEqual(calls, ["sealed"] if expect_called else [])
 
     def test_rejects_invalid_duration(self):
         for raw in ("true", "0", "-10", "null", '"12"', "1e999", "NaN"):
@@ -552,6 +559,7 @@ class ForecastTests(unittest.TestCase):
                 self.assertFalse((ws / "AGENTS.md").exists())
                 self.assertFalse(home.is_relative_to(ws))
                 self.assertTrue((ws / ".git").is_dir())
+                self.assertIn("--no-server", cmd)
                 self.assertEqual(cmd[cmd.index("--add-dir") + 1], str(ws))
                 plugin = json.loads((ws / ".agents/plugins/timesense/mcp_config.json").read_text())
                 self.assertEqual(plugin["mcpServers"]["desk"]["env"]["HOME"], tmp)
@@ -576,3 +584,128 @@ class ForecastTests(unittest.TestCase):
             self.assertEqual(result["usage"], dict(input_tokens=340, cached_input_tokens=300, output_tokens=19))
             self.assertEqual(result["attested_models"], ["observed"])
             self.assertEqual(result["tool_calls"], 2)
+
+    def test_antigravity_timeout_gate_and_quota(self):
+        import io
+        from timesense import cli_adapters, forecast
+
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, AGY_BIN=sys.executable):
+            root = Path(tmp)
+            cases = [
+                ("bare_429", "WARN http 429 retried\n", True, "timeout"),
+                ("quota_after_tool", "RESOURCE_EXHAUSTED\n", True, "quota"),
+                ("missing_gate", "", False, "infrastructure"),
+            ]
+            for label, err_text, gate, expected in cases:
+                raw = root / f"raw_{label}"
+                def launch(ctx, cmd, env, events, stderr, err_text=err_text, gate=gate, raw=raw):
+                    self.assertIn("--no-server", cmd)
+                    events.write_text('{"event":"step_update","step_update":{"step_type":"tool","state":"DONE"}}\n')
+                    stderr.write_text(err_text)
+                    if gate:
+                        (raw / "agy-gate.jsonl").write_text('{"event":"SessionStart"}\n')
+                    return -9, 3000.0, True
+                with self.subTest(label=label), patch("timesense.cli_adapters._launch", launch):
+                    res = cli_adapters.run_antigravity(dict(cwd=root / f"w_{label}", raw_dir=raw, model="m",
+                                                            effort="high", prompt="", servers={}, tools={}, task_note=""))
+                self.assertEqual(res["status"], expected)
+
+            spec = root / "gate_spec.json"
+            gate_raw = root / "gate_raw"
+            gate_raw.mkdir()
+            spec.write_text(json.dumps({"raw_dir": str(gate_raw), "cwd": str(root), "brain": str(root / "brain"),
+                                        "tools": {}, "note": "blind"}))
+            for tool_name in ("update_focus", "read_file"):
+                payload = json.dumps({"hookEventName": "PreToolUse", "toolCall": {"name": tool_name, "args": {}}})
+                out = io.StringIO()
+                with patch.object(sys, "stdin", io.StringIO(payload)), patch.object(sys, "stdout", out):
+                    cli_adapters.agy_hook_gate(str(spec))
+                self.assertEqual(json.loads(out.getvalue())["decision"], "deny")
+
+            blind_rcpt = dict(status="completed", requested_model="m", observed_model="m", tool_calls=1,
+                              prompt_sha256="x", note_sha256="y")
+            with patch.object(forecast, "call", return_value=(blind_rcpt, '{"minutes": 5}')):
+                with self.assertRaisesRegex(forecast.Unavailable, "tool"):
+                    forecast.ask("neon", root / "blind_time", "p", ("minutes",))
+
+    def test_claude_surfaces_secondary_model_symmetrically(self):
+        from timesense import cli_adapters
+
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, CLAUDE_BIN=sys.executable):
+            root = Path(tmp)
+            seen_cmds = []
+            def launch(ctx, cmd, env, events, stderr):
+                seen_cmds.append(cmd)
+                evs = [
+                    {"type": "system", "subtype": "init", "model": "claude-opus-5-5", "claude_code_version": "2.1",
+                     "apiKeySource": "none"},
+                    {"type": "assistant", "message": {"model": "claude-opus-5-5", "content": []}},
+                    {"type": "assistant", "message": {"model": "claude-haiku-4-5", "content": []}},
+                    {"type": "result", "subtype": "success", "is_error": False, "result": "ok",
+                     "usage": {"input_tokens": 10, "output_tokens": 5}},
+                ]
+                events.write_text("\n".join(map(json.dumps, evs)) + "\n")
+                stderr.write_text("")
+                return 0, 1.0, False
+            with patch("timesense.cli_adapters._launch", launch):
+                blind = cli_adapters.run_claude(dict(cwd=root / "c1", raw_dir=root / "c1r", model="claude-opus-5-5",
+                                                     effort="high", prompt="", servers={}, tools={}, task_note=""))
+                with_mcp = cli_adapters.run_claude(dict(cwd=root / "c2", raw_dir=root / "c2r", model="claude-opus-5-5",
+                                                        effort="high", prompt="",
+                                                        servers={"desk": {"command": "x", "args": []}},
+                                                        tools={"desk": ["shell"]}, task_note=""))
+            self.assertNotIn("--safe-mode", seen_cmds[0])
+            self.assertNotIn("--safe-mode", seen_cmds[1])
+            self.assertEqual(blind["observed_model"], "claude-haiku-4-5")
+            self.assertEqual(with_mcp["observed_model"], "claude-haiku-4-5")
+
+    def test_opencode_timeout_truncation_and_quota(self):
+        from timesense import cli_adapters
+
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, OPENCODE_BIN=sys.executable):
+            root = Path(tmp)
+            for label, err_text, expected in (
+                    ("bare_429", "elapsed 429 ms\n", "timeout"),
+                    ("quota_after_tool", "usage limit reached\n", "quota")):
+                cwd = root / label
+                cwd.mkdir()
+                def launch(ctx, cmd, env, events, stderr, err_text=err_text):
+                    events.write_text('{"type":"tool_use","part":{"tool":"desk_shell","state":{"status":"completed"}}}\n'
+                                      '{"type":"text","part":{"text":"cut-mid-line')
+                    stderr.write_text(err_text)
+                    return -9, 3000.0, True
+                with self.subTest(label=label), patch("timesense.cli_adapters._launch", launch):
+                    res = cli_adapters.run_opencode(dict(cwd=cwd, raw_dir=root / f"r_{label}",
+                                                         model="opencode-go/deepseek-v4.1-flash", effort="high",
+                                                         prompt="", servers={"desk": {"command": "x", "args": []}},
+                                                         tools={"desk": ["shell"]}, task_note=""))
+                self.assertEqual(res["status"], expected)
+
+    def test_desk_logs_final_100ms_and_never_forces_orbstack(self):
+        import runpy
+        from mcp.server.mcpserver import MCPServer
+        from timesense import desk
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "clock.json").write_text(json.dumps([0.0, 3000.0]))
+            with patch.multiple(desk, log_dir=root, docker="docker", container="cid", create=True), \
+                    patch.object(desk.time, "monotonic", return_value=2999.95):
+                reply = desk.shell("echo hi")
+            self.assertIn("Session has ended.", reply)
+            logged = [json.loads(line) for line in (root / "events.jsonl").read_text().splitlines()]
+            self.assertEqual(len(logged), 2)
+            self.assertEqual(logged[1]["code"], 124)
+
+            orb = root / ".orbstack/run/docker.sock"
+            orb.parent.mkdir(parents=True)
+            orb.touch()
+            seen = {}
+            env = {k: v for k, v in os.environ.items() if k not in ("DOCKER_HOST", "DOCKER_CONTEXT")}
+            env["HOME"] = str(root)
+            with (patch.dict(os.environ, env, clear=True),
+                  patch.object(sys, "path", [str(Path(desk.__file__).parent), *sys.path]),
+                  patch.object(sys, "argv", [desk.__file__, "cid", str(root), "docker"]),
+                  patch.object(MCPServer, "run", lambda self: seen.setdefault("host", os.environ.get("DOCKER_HOST")))):
+                runpy.run_path(desk.__file__, run_name="__main__")
+            self.assertIsNone(seen["host"])

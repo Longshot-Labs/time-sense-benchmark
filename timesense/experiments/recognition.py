@@ -60,7 +60,7 @@ def answer(folder, arm, expected, meta, *, launch):
         else:
             require(launch, f"Missing {arm} recognition answer in {folder}")
             require(identity(meta["agent"]) == meta["system"], "Recognition CLI changed")
-            with sandbox.worker_slot(shared=True):
+            with sandbox.worker_slot():
                 receipt, text = call(meta["agent"], expected, path)
             if receipt["status"] in ("infrastructure", "quota"):
                 raise Unavailable(f"Recognition {arm}: {receipt['status']}")

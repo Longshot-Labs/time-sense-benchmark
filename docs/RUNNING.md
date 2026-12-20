@@ -18,7 +18,7 @@ The catalog is local. Fetch verifies the pinned upstream release. The control ch
 
 ## Run and export
 
-On a shared account, Time Sense uses `~/.timesense-worker.lock` to run one preparation, initial forecast, build or grade at a time across checkouts. Read-only checkpoint replays can run together. The build clock excludes lock waits.
+On a shared account, Time Sense uses `~/.timesense-worker.lock` to run one preparation, forecast, build, grade or replay at a time across checkouts. The build clock excludes lock waits.
 
 The worker receives the ticket without the initial forecast. The clock starts at CLI launch and stops at CLI exit. Checkpoints at minutes 1, 2 and 5 and the 50-minute limit include CLI startup and local builds or tests. Workspace preparation, offline forecasts and external grading are excluded.
 
@@ -51,7 +51,7 @@ The runner reuses controls when the image, grader and source match. Each jobs di
 
 ### Read the export
 
-`forecasts.csv` lists each estimate. `summary.json` groups results by agent. Time error uses passing submissions with a valid estimate. A time forecast must contain one JSON object with a single positive, finite `minutes` number. The parser accepts surrounding prose. Invalid time estimates leave the error blank. The scorer substitutes 0.5 for missing probabilities. Failures and timeouts miss all three deadlines. New verdicts identify the graded patch by SHA-256. Older runs without this hash remain readable.
+`forecasts.csv` lists each estimate. `summary.json` groups results by agent. Time error uses passing submissions with a valid estimate. A time forecast must contain one JSON object with a single positive, finite `minutes` number. The parser accepts surrounding prose. Invalid time estimates leave the error blank. The scorer substitutes 0.5 for missing probabilities. Failures and timeouts miss all three deadlines. Verdicts identify the graded patch by SHA-256.
 
 Each forecast row repeats the build’s token counts. Count each build once. New runs include cache reads in input totals. For example, 40 fresh tokens and 300 cache reads give `build_input_tokens=340` and `build_cached_input_tokens=300`. Re-exporting older Neon runs preserves their original counts, which excluded cache reads from the input total.
 
@@ -87,7 +87,7 @@ For four workers and three repeats, combine the run directories and use `python 
 python -m timesense grade openlibrary-00bec1e7 --patch submission.patch
 ```
 
-The verifier applies the patch in a fresh container, runs the upstream test script and checks its verdict against both the reward and the required test results. Incomplete or inconsistent grading raises an error.
+The verifier applies the patch in a fresh container, runs the upstream test script and checks its verdict against both the reward and the required test results. Incomplete or inconsistent grading raises an error. The separate verifier keeps held-out tests out of the agent container, while upstream `pro.sh` still runs tests as UID 1000 alongside `grade.py`; audit `submissions/*.patch` for adversarial evals.
 
 ## Isolation
 
@@ -99,9 +99,9 @@ Commands start in `/work/repo`. Each command can use the remaining session time,
 
 Each checkout has one commit and no remotes. The launcher rejects dirty trees, verifier directories and environment variable names that suggest a credential. The host CLI needs its usual connection to the model provider. Its login stays outside the workspace.
 
-A fresh Git index captures edits and new files relative to the original commit. The agent’s shell disables core dumps to keep crash reports out of the diff. Time Sense rejects patches larger than 2 MiB before grading.
+An isolated temporary Git directory captures edits and new files relative to the original commit without reading repo, global or XDG Git config (preserving only `.git/info/exclude`). The agent’s shell disables core dumps to keep crash reports out of the diff. Patches over 2 MiB are capped at capture and fail at the `patch` stage rather than dropping as infrastructure faults.
 
-If the CLI finishes exactly at 50 minutes, the submission counts. At timeout the runner freezes the workspace and grades the captured patch separately. A passing patch at timeout has `patch_passed=True`, `status=timeout` and no `verified_minutes`. It misses all delivery deadlines because the agent never submitted on time.
+When the CLI exits or reaches 50 minutes, the runner freezes the workspace and grades the captured patch. A passing patch at timeout has `patch_passed=True`, `status=timeout` and no `verified_minutes`. It misses all delivery deadlines because the agent never submitted on time.
 
 ## Offline tests
 

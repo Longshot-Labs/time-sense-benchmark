@@ -69,18 +69,14 @@ class RoundTrip(unittest.TestCase):
         self.calls.append(prompt)
         status = "completed"
         seconds = 1
-        replay = path.parent.name in ("clock", "progress", "recognition")
         with (self.root / ".timesense-worker.lock").open("a") as other:
-            if replay:
-                fcntl.flock(other, fcntl.LOCK_SH | fcntl.LOCK_NB)
             with self.assertRaises(BlockingIOError):
-                fcntl.flock(other, (fcntl.LOCK_EX if replay else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+                fcntl.flock(other, fcntl.LOCK_SH | fcntl.LOCK_NB)
         if kwargs.get("cid"):
             self.assertEqual(len(self.calls), 3)
             self.assertEqual(kwargs["seconds"], CAP)
             seconds, status, answer = self.elapsed, self.terminal, "I finished."
-            if status == "timeout" or seconds > CAP:
-                kwargs["on_deadline"]()
+            kwargs["on_stop"]()
             events = [dict(id=0, start=1, command="cat config.json"),
                       dict(id=0, end=2, code=0, result='Exit 0\n{"secret": "fixture value", "port": 4567}'),
                       dict(id=1, start=3, command="check ./package"),
@@ -140,7 +136,7 @@ class RoundTrip(unittest.TestCase):
         with (patch("builtins.print"), patch("timesense.runner.identity", return_value=self.system),
               patch("timesense.sandbox.image_id", return_value="pinned"),
               patch("timesense.sandbox.capture", return_value=patch_bytes) as capture,
-              patch("timesense.sandbox.deadline_patch", return_value=patch_bytes) as freeze,
+              patch("timesense.sandbox.freeze", return_value=patch_bytes) as freeze,
               patch("timesense.sandbox.trial", side_effect=fake_trial) as trial_call,
               patch("timesense.forecast.call", side_effect=self.call),
               patch("timesense.runner.call", side_effect=self.call)):
@@ -155,8 +151,8 @@ class RoundTrip(unittest.TestCase):
             self.detect.assert_called_once_with()
             self.assertEqual(trial_call.call_count, 1)
             self.assertEqual(len(graded), 1)
-            self.assertEqual(freeze.call_count, int(self.terminal == "timeout" or self.elapsed > CAP))
-            self.assertEqual(capture.call_count + freeze.call_count, 1)
+            self.assertEqual(freeze.call_count, 1)
+            self.assertEqual(capture.call_count, 0)
         seconds = CAP if self.terminal == "timeout" else min(CAP, self.elapsed)
         active = [m for m in self.checkpoints if seconds > 60 * m]
         self.assertEqual(len(self.calls), 3 + 4 * len(active))
@@ -788,3 +784,44 @@ class RoundTrip(unittest.TestCase):
         dump(trial / "trial.json", dict(bad, key=runner.trial_key(bad)))
         with self.assertRaisesRegex(ValueError, "Protocol changed"):
             export_runs(trial.parent, {self.case.name: self.case})
+
+    def test_oversized_patch_scores_as_failed_attempt_and_exports_safely(self):
+        oversized = b"x" * sandbox.LIMIT + b"\xff"
+        verdict = dict(passed=False, failed_at="patch", stages={}, detail="Patch exceeds 2 MiB",
+                       image="pinned", grader=self.case.grader_digest, patch_sha256=sha(oversized),
+                       harbor_checksum="chk")
+        jobs, out = self.root / "jobs_big", self.root / "share_big"
+
+        def fake_trial(case, root, agent, *, directory=None, **kwargs):
+            target = Path(directory)
+            dump(target / "sandbox.json", self.proof | dict(hardware_snapshot_sha256=output_hash(self.hardware)))
+            captured = runner.execute(request(case), "astra", "one", self.proof["base"], target)
+            return captured, verdict
+
+        with (patch("builtins.print"), patch("timesense.runner.identity", return_value=self.system),
+              patch("timesense.sandbox.image_id", return_value="pinned"),
+              patch("timesense.sandbox.freeze", return_value=oversized),
+              patch("timesense.sandbox.trial", side_effect=fake_trial),
+              patch("timesense.forecast.call", side_effect=self.call),
+              patch("timesense.runner.call", side_effect=self.call)):
+            trial = run(self.case, "astra", 1, jobs)
+        self.assertFalse((trial / "fault.json").exists())
+        scores = export_runs(jobs, {self.case.name: self.case})["astra"]
+        self.assertEqual((scores["attempts"], scores["passed"], scores["infrastructure_failures"]), (1, 0, 0))
+        rows = export(jobs, out, "development")
+        self.assertEqual(rows[0]["verifier"]["failed_at"], "patch")
+
+    def test_compare_rejects_mixed_environments_and_task_images(self):
+        from timesense.export import write_comparison
+
+        _, row_a = self.roundtrip()
+        row_b = json.loads(json.dumps(row_a))
+        row_b["agent"] = "opus"
+        row_b["trial"]["agent"] = "opus"
+        row_b["trial"]["hardware"]["emulation"] = "qemu"
+        with self.assertRaisesRegex(ValueError, "Mixed execution environments"):
+            write_comparison(self.root / "cmp1", [row_a, row_b], {"astra", "opus"}, workers=2)
+        row_b["trial"]["hardware"]["emulation"] = row_a["trial"]["hardware"]["emulation"]
+        row_b["trial"]["image"] = "other-image"
+        with self.assertRaisesRegex(ValueError, "Mixed task images"):
+            write_comparison(self.root / "cmp2", [row_a, row_b], {"astra", "opus"}, workers=2)

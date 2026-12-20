@@ -161,10 +161,6 @@ def read_checkpoint(folder, minute):
     return raw, record
 
 
-def read_snapshot(folder, minute):
-    return read_checkpoint(folder, minute)[0]
-
-
 def submission_clock(receipt, cap):
     """A completed call counts through the deadline, including a finish exactly at the cap."""
     elapsed = receipt.get("elapsed_seconds")
@@ -178,12 +174,16 @@ def submission_clock(receipt, cap):
 def execute(prompt, agent, cid, base, directory):
     stop = threading.Event()
     worker = None
-    frozen = None
+    patch = None
+    freeze_error = None
 
-    def deadline():
-        nonlocal frozen
+    def stop_build():
+        nonlocal patch, freeze_error
         stop.set()
-        frozen = sandbox.deadline_patch(cid, base)
+        try:
+            patch = sandbox.freeze(cid, base)
+        except Exception as exc:
+            freeze_error = exc
 
     def start(tick):
         nonlocal worker
@@ -192,7 +192,7 @@ def execute(prompt, agent, cid, base, directory):
 
     try:
         receipt, _ = call(agent, prompt, directory / "build", seconds=CAP, cid=cid,
-                          on_start=start, on_deadline=deadline)
+                          on_start=start, on_stop=stop_build)
     finally:
         stop.set()
         if worker is not None and worker.ident is not None:
@@ -200,12 +200,13 @@ def execute(prompt, agent, cid, base, directory):
     status = receipt["status"]
     if status not in {"completed", "timeout"}:
         raise Unavailable("Execution " + status)
-    if status == "completed" and receipt["observed_model"] != receipt["requested_model"]:
+    if receipt["observed_model"] != receipt["requested_model"]:
         raise Unavailable("Execution model changed")
+    if freeze_error is not None:
+        raise freeze_error
     status, seconds = submission_clock(receipt, CAP)
-    patch = frozen if status == "timeout" else sandbox.capture(cid, base)
     if patch is None:
-        raise Unavailable("Missing deadline snapshot")
+        raise Unavailable("Missing submission snapshot")
     (directory / "submission.patch").write_bytes(patch)
     dump(directory / "submission.json", dict(status=status, seconds=seconds, sha256=sha(patch), receipt=receipt))
     return patch
@@ -260,7 +261,7 @@ def checkpoint_evidence(meta, folder, rows, minute, patch, sample=None, *, creat
     return text
 
 
-@sandbox.worker_slot(shared=True)
+@sandbox.worker_slot()
 def replays(case, meta, directory):
     sealed_question(case, meta, directory)
     submitted = read(directory / "submission.json")

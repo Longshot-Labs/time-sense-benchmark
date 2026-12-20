@@ -18,7 +18,7 @@ PRIVATE = re.compile(r"/Users/|-----BEGIN [^-\n]*PRIVATE KEY|(?:ghp_|github_pat_
 
 def check_bytes(data):
     """Tripwire for accidental publication. Review new exports before sharing."""
-    require(not PRIVATE.search(data.decode("utf-8")), "Inspect possible private data in export")
+    require(not PRIVATE.search(data.decode("utf-8", errors="replace")), "Inspect possible private data in export")
 
 
 def store(path, data):
@@ -200,10 +200,19 @@ def load(root: Path, split: str):
     return rows
 
 
+def _environment(row):
+    hw = row["trial"].get("hardware") or {}
+    return tuple(hw.get(k) for k in ("docker_arch", "emulation", "host_cpu", "container_cpus", "container_memory_mib"))
+
+
 def write_comparison(jobs, rows, agents, *, workers=1):
     require(all("queue_seconds" not in r["trial"] for r in rows), "Compare delay runs separately")
     require(len({r["trial"].get("forecast_protocol") for r in rows}) <= 1, "Mixed forecast_protocol in comparison")
-    require(len({trial_checkpoints(r["trial"]) for r in rows}) <= 1, "Mixed checkpoints in comparison")
+    require(len({_environment(r) for r in rows}) <= 1, "Mixed execution environments in comparison")
+    images = {}
+    for r in rows:
+        image = r["trial"].get("image")
+        require(images.setdefault(r["task"], image) == image, "Mixed task images in comparison")
     peak = timing.check_schedule(rows, workers=workers)
     stats = scoring.summarize(rows, agents=agents)
     stats["schedule"] = dict(workers=workers, peak_builds=peak)

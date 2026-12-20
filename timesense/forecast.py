@@ -124,8 +124,10 @@ def ask(agent, directory, prompt, keys, outputs=None, *, note=None):
     receipt, answer = call(agent, prompt, attempt, outputs=outputs, **extra)
     if receipt["status"] in ("infrastructure", "quota"):
         raise Unavailable(f"{directory.name}: {receipt['status']}")
-    if receipt["status"] == "completed" and receipt["observed_model"] != receipt["requested_model"]:
+    if receipt["observed_model"] != receipt["requested_model"]:
         raise Unavailable("Forecast model changed")
+    if outputs is None and receipt.get("tool_calls"):
+        raise Unavailable("Forecast used a tool")
     value, reason = parse(answer, keys)
     if receipt["status"] != "completed":
         value, reason = None, receipt["status"]

@@ -83,7 +83,7 @@ def final_message(raw: Path, provider: str):
     return ""
 
 
-def call(agent, prompt, directory, *, seconds=180, cid=None, on_start=None, on_deadline=None, outputs=None, note=None):
+def call(agent, prompt, directory, *, seconds=180, cid=None, on_start=None, on_stop=None, outputs=None, note=None):
     """The caller owns a new private directory for every invocation."""
     provider, model, _ = MODELS[agent]
     directory = Path(directory).resolve()
@@ -120,7 +120,7 @@ def call(agent, prompt, directory, *, seconds=180, cid=None, on_start=None, on_d
             response = ADAPTERS[provider](dict(
                 model=model, effort=EFFORT, prompt=prompt, cwd=Path(blank), raw_dir=raw,
                 timeout=seconds, tools=tools, servers=servers, task_note=note, on_start=start,
-                on_deadline=on_deadline))
+                on_stop=on_stop))
         answer = final_message(raw, provider)
     except Exception as exc:
         dump(directory / "error.json", {"type": type(exc).__name__, "reason": str(exc)[:1000]})

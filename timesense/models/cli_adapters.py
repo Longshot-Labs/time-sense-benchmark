@@ -79,8 +79,8 @@ def _launch(ctx, command, env, events_path, stderr_path):
                 pass
             proc.communicate()
         elapsed = time.monotonic() - started
-        if (timed_out or elapsed > ctx["timeout"]) and ctx.get("on_deadline"):
-            ctx["on_deadline"]()
+        if (timed_out or proc.returncode == 0) and ctx.get("on_stop"):
+            ctx["on_stop"]()
         return proc.returncode, elapsed, timed_out
 
 
@@ -102,7 +102,7 @@ def _split_input_usage(usage, read_field):
                 cached_input_tokens=reads if valid else None, output_tokens=usage.get("output_tokens"))
 
 
-def _iter_jsonl(path: Path, *, strict: bool = False) -> list[dict[str, Any]]:
+def _iter_jsonl(path: Path, *, strict: bool = False, allow_truncated: bool = False) -> list[dict[str, Any]]:
     def unique_fields(pairs):
         obj = dict(pairs)
         if len(obj) != len(pairs):
@@ -112,14 +112,16 @@ def _iter_jsonl(path: Path, *, strict: bool = False) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     if not path.is_file():
         return rows
-    for line in path.read_text(encoding="utf-8", errors="strict" if strict else "replace").split("\n"):
-        line = line.strip()
-        if not line:
-            continue
+    raw_lines = path.read_bytes().split(b"\n")
+    for index, raw_line in enumerate(raw_lines):
+        trailing = allow_truncated and index == len(raw_lines) - 1
         try:
+            line = raw_line.decode("utf-8", errors="strict" if strict else "replace").strip()
+            if not line:
+                continue
             obj = json.loads(line, object_pairs_hook=unique_fields if strict else None)
-        except ValueError:
-            if strict:
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            if strict and not trailing:
                 raise
             continue
         if isinstance(obj, dict):
@@ -182,18 +184,19 @@ def agy_hook_gate(spec_path_str: str) -> None:
     decision: dict[str, Any] = {"decision": "deny", "reason": "Use the task desk shell MCP tool."}
     read_scope = None
 
-    if name in AGY_BOOKKEEPING_TOOLS or tool in spec["tools"].get(server, []):
-        decision = {"decision": "allow"}
-    elif name in {"view_file", "read_file"}:
-        key = "Path" if "Path" in args else "TargetFile"
-        target = Path(str(args.get(key, ""))).resolve()
-        location = _agy_read_scope(spec, raw_dir, target)
-        if location and target.is_file():
-            read_scope, relative = location
-            dest = cwd / "_mcp_steps" / relative
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(target, dest)
-            decision = {"decision": "allow", "overwrite": {key: str(dest)}}
+    if spec["tools"]:
+        if name in AGY_BOOKKEEPING_TOOLS or tool in spec["tools"].get(server, []):
+            decision = {"decision": "allow"}
+        elif name in {"view_file", "read_file"}:
+            key = "Path" if "Path" in args else "TargetFile"
+            target = Path(str(args.get(key, ""))).resolve()
+            location = _agy_read_scope(spec, raw_dir, target)
+            if location and target.is_file():
+                read_scope, relative = location
+                dest = cwd / "_mcp_steps" / relative
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(target, dest)
+                decision = {"decision": "allow", "overwrite": {key: str(dest)}}
 
     rec = dict(event="PreToolUse", tool=name, server=server, mcp_tool=tool, decision=decision["decision"])
     if read_scope:
@@ -284,7 +287,7 @@ def run_antigravity(ctx: dict[str, Any]) -> dict[str, Any]:
 
     cli_version = subprocess.check_output([agy_bin, "--version"], cwd=ws, text=True, env=env, timeout=15).strip()
     cmd = [
-        agy_bin, "--model", model, "--sandbox", "--disable-slash-commands", "--add-dir", str(ws),
+        agy_bin, "--no-server", "--model", model, "--sandbox", "--disable-slash-commands", "--add-dir", str(ws),
         "--settings", json.dumps(settings), "--input-format", "stream-json", "--output-format", "stream-json",
     ]
 
@@ -328,9 +331,9 @@ def run_antigravity(ctx: dict[str, Any]) -> dict[str, Any]:
     if result_obj.get("status") != "SUCCESS":
         err_blob += " " + stderr_path.read_text(encoding="utf-8", errors="replace")[-2000:]
 
-    if re.search(r"RESOURCE_EXHAUSTED|quota.{0,45}(?:exceed|exhaust|limit)|rate limit|\b429\b", err_blob, re.I | re.S):
+    if re.search(r"RESOURCE_EXHAUSTED|quota.{0,45}(?:exceed|exhaust|limit)|rate limit|429 too many", err_blob, re.I | re.S):
         status = "quota"
-    elif timed_out:
+    elif timed_out and gate_started:
         status = "timeout"
     elif rc == 0 and result_obj.get("status") == "SUCCESS" and gate_started:
         status = "completed"
@@ -347,10 +350,10 @@ def run_antigravity(ctx: dict[str, Any]) -> dict[str, Any]:
             "output_tokens": u.get("outputTokens") or u.get("completion_tokens") or u.get("output_tokens"),
             "cached_input_tokens": u.get("cachedTokens") or u.get("cached_input_tokens") or u.get("cache_read_tokens"),
         }
+    observed = next((m for m in seen_models if m != model), seen_models[0] if seen_models else (init_model or model))
     return _receipt("antigravity-cli", model, cli_version, status=status, rc=rc, elapsed=elapsed,
                     calls=tool_calls, usage=usage, error=err_blob.strip()[-1200:] if status != "completed" else None,
-                    observed=seen_models[0] if seen_models else (init_model or model),
-                    attested_models=seen_models, gate_present=gate_started)
+                    observed=observed, attested_models=seen_models, gate_present=gate_started)
 
 
 def run_claude(ctx: dict[str, Any]) -> dict[str, Any]:
@@ -452,10 +455,10 @@ def run_claude(ctx: dict[str, Any]) -> dict[str, Any]:
     u = res_ev.get("usage") if isinstance(res_ev.get("usage"), dict) else {}
     usage = _split_input_usage(u, "cache_read_input_tokens")
     models = sorted(observed)
+    served = next((m for m in models if m != requested), models[0] if models else (init_ev.get("model") or requested))
     return _receipt("claude-code", requested, init_ev.get("claude_code_version"),
                     status=status, rc=rc, elapsed=elapsed, calls=len(calls), usage=usage, error=err_msg,
-                    observed=models[0] if len(models) == 1 else (init_ev.get("model") or requested),
-                    observed_models=models, api_key_source=init_ev.get("apiKeySource"))
+                    observed=served, observed_models=models, api_key_source=init_ev.get("apiKeySource"))
 
 
 def _tool_request(arguments, history):
@@ -527,13 +530,14 @@ def _wrapped_desk_calls_match(activity: list[tuple[str, dict[str, Any]]], path: 
                         or result.get("structured_content", {"result": text}) != {"result": text}):
                     return False
                 calls[signature[2], text] += 1
-        # A forced stop can interrupt a desk command. Both logs must show the
-        # same unfinished commands, and every exec/wait wrapper must still close.
+        # A forced stop can interrupt a desk command and its exec/wait wrapper.
+        # Both logs must still agree on all finished and pending desk calls.
         unfinished = Counter()
         for signature in started.values():
-            if not allow_pending or signature[:2] != ("desk", "shell"):
+            if not allow_pending or signature[:2] not in (("exec",), ("wait",), ("desk", "shell")):
                 return False
-            unfinished[signature[2]] += 1
+            if signature[:2] == ("desk", "shell"):
+                unfinished[signature[2]] += 1
         if not calls and not unfinished:
             return False
 
@@ -596,7 +600,7 @@ def run_codex(ctx: dict[str, Any]) -> dict[str, Any]:
                     and ctx["servers"].keys() == ctx["tools"].keys())
     wrapped = False
     try:
-        events = _iter_jsonl(events_path, strict=True)
+        events = _iter_jsonl(events_path, strict=True, allow_truncated=timed_out)
     except ValueError:
         events = []
         other_tools.append("malformed Codex event stream")
@@ -687,7 +691,7 @@ def run_opencode(ctx: dict[str, Any]) -> dict[str, Any]:
     answer, errors = [], []
     reason, calls = None, 0
     usage = dict(input_tokens=0, output_tokens=0, cached_input_tokens=0)
-    for event in _iter_jsonl(events, strict=True):
+    for event in _iter_jsonl(events, strict=True, allow_truncated=timed_out):
         kind, part = event["type"], event.get("part", {})
         if kind == "error":
             detail = event.get("error") or {}
@@ -713,7 +717,7 @@ def run_opencode(ctx: dict[str, Any]) -> dict[str, Any]:
     error = "\n".join(errors) or stderr.read_text(errors="replace")
     if not errors and not timed_out and rc == 0 and reason == "stop":
         status = "completed"
-    elif re.search(r"rate.?limit|usage limit|subscription has ended|quota|\b429\b", error, re.I):
+    elif re.search(r"rate.?limit|usage limit|subscription has ended|quota|429 too many", error, re.I):
         status = "quota"
     elif timed_out and not errors:
         status = "timeout"

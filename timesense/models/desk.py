@@ -1,7 +1,6 @@
 """Host MCP surface. Commands run only as UID 1000 inside this session's container."""
 
 import json
-import os
 import subprocess
 import sys
 import time
@@ -65,8 +64,6 @@ def shell(command: str) -> str:
     """
     origin, cap = json.loads((log_dir / "clock.json").read_text())
     elapsed = time.monotonic() - origin
-    if cap - elapsed < 0.1:
-        return "Session has ended."
     key = uuid.uuid4().hex[:12]
     record(id=key, start=elapsed, command=command)
     notice = wait_for_slot(log_dir, key, origin)
@@ -97,7 +94,4 @@ def shell(command: str) -> str:
 if __name__ == "__main__":
     container, directory, docker = sys.argv[1:]
     log_dir = Path(directory)
-    orb = Path.home() / ".orbstack/run/docker.sock"
-    if orb.exists() and not os.environ.get("DOCKER_CONTEXT"):
-        os.environ.setdefault("DOCKER_HOST", "unix://" + str(orb))
     desk.run()

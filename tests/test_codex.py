@@ -78,8 +78,11 @@ class CodexTests(unittest.TestCase):
         a, b, c = shell("a"), shell("b", "check"), shell("c", "check")
         first, second, third = ledger("1", a), ledger("2", b), ledger("3", c)
         for items, rows, done in (([("item.started", EXEC), pending(a), EXEC], first[:1], 0),
+                                  ([("item.started", EXEC), pending(a)], first[:1], 0),
+                                  ([EXEC, pending(a), ("item.started", WAIT)], first[:1], 0),
+                                  ([EXEC, pending(a), "{"], first[:1], 0),
                                   ([EXEC, a, pending(b), pending(c), WAIT], first + third[:1] + second[:1], 1)):
-            with self.subTest(done=done):
+            with self.subTest(done=done, items=items):
                 result = self.replay(items, rows, timed_out=True)
                 self.assertEqual((result["status"], result["tool_calls"]), ("timeout", done))
                 self.assertEqual(self.replay(items, rows)["status"], "infrastructure")
@@ -91,9 +94,11 @@ class CodexTests(unittest.TestCase):
                             ([EXEC, pending(a)], [dict(start[0], command="different")]),
                             ([EXEC, pending(a), pending(b)], start), ([EXEC, pending(a)], start * 2),
                             ([EXEC, pending(a)], start + ledger("2", b)[:1]), ([EXEC, WAIT], []),
-                            ([EXEC, pending(a), ("item.started", WAIT)], start),
                             ([EXEC, pending(a), dict(b, server="other")], start),
-                            ([EXEC, pending(a), "{"], start), ([EXEC, pending(a)], start + ["{"]),
+                            ([EXEC, "{", pending(a)], start),
+                            ([EXEC, pending(a), "{\n"], start),
+                            ([EXEC, pending(a), '{"type":"item.completed","item":{"id":"w","type":"tool_call","tool":"bad","tool":"wait"}}'], start),
+                            ([EXEC, pending(a)], start + ["{"]),
                             ([EXEC, pending(a), b], start + ledger("2", shell("b", text="changed")))):
             with self.subTest(items=items, rows=rows):
                 self.assertEqual(self.replay(items, rows, timed_out=True)["status"], "infrastructure")
