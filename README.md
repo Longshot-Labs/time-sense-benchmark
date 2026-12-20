@@ -36,3 +36,9 @@ uv run --locked python -m timesense export
 Keep `jobs/` private. It contains prompts, patches and client logs as well as the exported forecasts and scores.
 
 [Run the evaluator](docs/RUNNING.md) · [Follow a run through the code](timesense/README.md) · [Review a trace](docs/QA.md)
+
+## Related work
+
+- **[AgentTime](https://arxiv.org/abs/2610.09944)** tests whether agents can follow explicit duration budgets (e.g. "work for one hour"), forecast initial runtime and estimate elapsed time retrospectively across 222 multi-domain tasks. Time Sense instead measures unprompted natural completion on verifiable software tickets, scores joint delivery-probability curves (`p5`, `p15`, `p50`) including failures and timeouts, and isolates mid-task updating by pairing blind clock-only replays against replays that see frozen shell history and code diffs.
+- **[SWE-Time](https://arxiv.org/abs/2611.12083)** benchmarks temporal reasoning over a repository’s Git history—tracing regressions backward to a first-bad commit and reasoning forward about how proposed changes affect later behavior. Time Sense studies execution time rather than repository history: how accurately a coding agent predicts and revises its own wall-clock time to a verified fix.
+- **[METR’s time horizon](https://arxiv.org/abs/2503.14499)** calibrates agent capability against *human* task duration, and **[Termination Lag](https://arxiv.org/abs/2611.14960)** measures how many extra steps coding agents spend after writing a first correct patch. Time Sense measures an agent’s calibration against its *own* runtime and tracks whether checkpoint patches already match the final submission.
