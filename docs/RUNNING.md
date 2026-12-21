@@ -62,7 +62,7 @@ Each forecast row repeats the build’s token counts. Count each build once. New
 | Retry | A matching submission is reused. A fault before submission gets a fresh directory and counts under `infrastructure_failures`. |
 | CLI change | A mismatch in an initial forecast stops the build and counts under `cli_version_stops`. Completed trials keep their scores. `cli_version_mismatches` lists affected stages in the CSV and counts affected trials in the summary. Blank versions are unknown. |
 | Extreme forecast | Signed log₂ errors are limited to ±511 bits so the factor between two forecasts stays finite. This affects ratios beyond roughly 10¹⁵⁴ in either direction. |
-| Open Codex shell call | A normal exit with an unfinished wrapped call is a fault. An enforced deadline counts as a timeout when the CLI and desk agree on finished and pending calls. |
+| Open Codex shell call | A normal exit with an unfinished shell call is a fault. An enforced deadline counts as a timeout when the CLI and desk agree on finished and pending calls. |
 
 Two columns help explain a miss after the run. Neither enters a forecast.
 

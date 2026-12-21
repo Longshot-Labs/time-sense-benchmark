@@ -461,42 +461,13 @@ def run_claude(ctx: dict[str, Any]) -> dict[str, Any]:
                     observed=served, observed_models=models, api_key_source=init_ev.get("apiKeySource"))
 
 
-def _tool_request(arguments, history):
-    if history:
-        from .history import OutputRead
-        return OutputRead.model_validate(arguments)
-    if set(arguments) != {"command"} or not isinstance(arguments["command"], str):
-        raise ValueError("Invalid shell arguments")
-    return arguments["command"]
+def _codex_calls_match(activity: list[tuple[str, dict[str, Any]]], path: Path,
+                       tools: dict[str, list[str]], *, allow_pending: bool = False) -> bool:
+    """Reconcile direct and exec/wait-wrapped Codex MCP calls against the host ledger."""
+    from .history import OutputRead
 
-
-def _recorded_desk_calls(path: Path, history: bool) -> tuple[Counter, Counter]:
-    """Read the desk log independently of the order in which Codex reports results."""
-    pending, seen, calls = {}, set(), Counter()
-    for event in _iter_jsonl(path, strict=True):
-        key = event["id"]
-        if not isinstance(key, str) or not key:
-            raise ValueError("Invalid desk event")
-        if "start" in event and key not in seen:
-            seen.add(key)
-            args = {k: v for k, v in event.items() if k not in ("id", "start")}
-            pending[key] = _tool_request(args, history)
-        elif set(event) == {"id", "end", "code", "result"}:
-            calls[pending.pop(key), event["result"]] += 1
-        else:
-            raise ValueError("Invalid desk event")
-    return calls, Counter(pending.values())
-
-
-def _wrapped_desk_calls_match(activity: list[tuple[str, dict[str, Any]]], path: Path, *,
-                              history: bool = False, allow_pending: bool = False) -> bool:
-    """Codex can batch MCP calls under exec and emit completion-only wait markers.
-
-    CLI and desk IDs are independent. Match command/result pairs with multiplicity
-    so parallel calls may finish in any order, without accepting unlogged calls.
-    """
-    started, completed = {}, set()
-    calls = Counter()
+    history = "history" in tools
+    started, completed, calls = {}, set(), Counter()
     try:
         for phase, item in activity:
             key = item["id"]
@@ -507,8 +478,10 @@ def _wrapped_desk_calls_match(activity: list[tuple[str, dict[str, Any]]], path: 
                     return False
                 signature = (item["tool"],)
             else:
-                request = _tool_request(item["arguments"], history)
-                if item.get("error") is not None:
+                request = OutputRead.model_validate(item["arguments"]) if history else item["arguments"]["command"]
+                if ((not history and not isinstance(request, str))
+                        or item.get("error") is not None
+                        or item["tool"] not in tools.get(item["server"], ())):
                     return False
                 if phase == "item.started" and (item["status"] != "in_progress" or item.get("result") is not None):
                     return False
@@ -529,19 +502,29 @@ def _wrapped_desk_calls_match(activity: list[tuple[str, dict[str, Any]]], path: 
                         or result["content"] != [{"type": "text", "text": text}]
                         or result.get("structured_content", {"result": text}) != {"result": text}):
                     return False
-                calls[signature[2], text] += 1
+                calls[request, text] += 1
         # A forced stop can interrupt a desk command and its exec/wait wrapper.
-        # Both logs must still agree on all finished and pending desk calls.
-        unfinished = Counter()
-        for signature in started.values():
-            if not allow_pending or signature[:2] not in (("exec",), ("wait",), ("desk", "shell")):
-                return False
-            if signature[:2] == ("desk", "shell"):
-                unfinished[signature[2]] += 1
-        if not calls and not unfinished:
+        unfinished = Counter(sig[2] for sig in started.values() if len(sig) == 3)
+        if (started and not allow_pending) or (history and unfinished) or (activity and not (calls or unfinished)):
             return False
 
-        return _recorded_desk_calls(path, history) == (calls, unfinished)
+        pending, seen, recorded = {}, set(), Counter()
+        for event in _iter_jsonl(path, strict=True):
+            key = event["id"]
+            if not isinstance(key, str) or not key:
+                return False
+            if "start" in event and key not in seen and (history or set(event) == {"id", "start", "command"}):
+                seen.add(key)
+                req = (OutputRead.model_validate({k: v for k, v in event.items() if k not in ("id", "start")})
+                       if history else event["command"])
+                if not history and not isinstance(req, str):
+                    return False
+                pending[key] = req
+            elif set(event) == {"id", "end", "code", "result"}:
+                recorded[pending.pop(key), event["result"]] += 1
+            else:
+                return False
+        return (recorded, Counter(pending.values())) == (calls, unfinished)
     except (IndexError, KeyError, OSError, TypeError, ValueError):
         return False
 
@@ -596,9 +579,8 @@ def run_codex(ctx: dict[str, Any]) -> dict[str, Any]:
     other_tools: list[Any] = []
     tool_calls = 0
     activity = []
-    logged_tools = (ctx["tools"] in ({"desk": ["shell"]}, {"history": ["read_output"]})
-                    and ctx["servers"].keys() == ctx["tools"].keys())
-    wrapped = False
+    known_tools = (ctx["tools"] in ({}, {"desk": ["shell"]}, {"history": ["read_output"]})
+                   and ctx["servers"].keys() == ctx["tools"].keys())
     try:
         events = _iter_jsonl(events_path, strict=True, allow_truncated=timed_out)
     except ValueError:
@@ -616,34 +598,30 @@ def run_codex(ctx: dict[str, Any]) -> dict[str, Any]:
                 other_tools.append("malformed Codex item")
                 continue
             itype = item.get("type")
-            if itype == "mcp_tool_call":
-                if etype == "item.completed":
+            if itype in ("mcp_tool_call", "tool_call"):
+                if itype == "mcp_tool_call" and etype == "item.completed":
                     tool_calls += 1
-                server, tool = item.get("server"), item.get("tool")
-                if not isinstance(server, str) or tool not in ctx["tools"].get(server, []):
-                    other_tools.append([server, tool])
-                activity.append((etype, item))
-            elif itype == "tool_call" and logged_tools:
-                wrapped = True
                 activity.append((etype, item))
             elif itype not in ("agent_message", "reasoning", "todo_list", "plan_update"):
                 other_tools.append(itype)
 
-    if wrapped and not other_tools:
-        if not _wrapped_desk_calls_match(activity, raw_dir.parent / "events.jsonl",
-                                         history="history" in ctx["tools"],
-                                         allow_pending=timed_out and rc not in (None, 0)):
-            other_tools.append("unverified Codex wrapper activity")
     err_str = " ".join(errors)
     stderr_tail = stderr_path.read_text(encoding="utf-8", errors="replace")[-2000:]
     combined_lower = (err_str + " " + stderr_tail).lower()
+    is_quota = any(s in combined_lower for s in ("usage limit", "quota", "rate limit", "429 too many", "resets at"))
+    allow_pending = (timed_out and rc not in (None, 0)) or (is_quota and not (rc == 0 and usage))
+    if not other_tools and (
+        not known_tools or not _codex_calls_match(
+            activity, raw_dir.parent / "events.jsonl", ctx["tools"], allow_pending=allow_pending)
+    ):
+        other_tools.append("unverified Codex activity")
     if other_tools:
         status = "infrastructure"
         err_msg: str | None = f"Unexpected tools: {other_tools}"
     elif rc == 0 and usage:
         status = "completed"
         err_msg = None
-    elif any(s in combined_lower for s in ("usage limit", "quota", "rate limit", "429 too many", "resets at")):
+    elif is_quota:
         status = "quota"
         err_msg = (err_str or stderr_tail)[-900:]
     elif timed_out:

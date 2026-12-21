@@ -8,6 +8,7 @@ import uuid
 from pathlib import Path
 
 from mcp.server.mcpserver import MCPServer
+from pydantic import StrictStr
 
 if __package__:
     from .queue_gate import mask_budget, wait_for_slot
@@ -56,7 +57,7 @@ def shell_command(command, budget):
 
 
 @desk.tool()
-def shell(command: str) -> str:
+def shell(command: StrictStr) -> str:
     """Run Bash in the isolated Linux workspace /work/repo. Each call starts there.
     Use for reading files, editing via shell tools and running tests. Commands share the
     session deadline and return the last 32000 bytes. Use noninteractive checks and close open

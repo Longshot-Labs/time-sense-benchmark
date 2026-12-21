@@ -20,6 +20,7 @@ from timesense.forecast import (CAP, CHECKPOINTS, HORIZONS, context, forecast, p
 
 class DeskTests(unittest.TestCase):
     def test_shell_uses_remaining_session_after_queue(self):
+        from mcp.server.mcpserver.exceptions import ToolError
         from timesense import desk
 
         with (tempfile.TemporaryDirectory() as tmp,
@@ -28,9 +29,16 @@ class DeskTests(unittest.TestCase):
             (Path(tmp) / "clock.json").write_text(json.dumps([10, CAP]))
             clock.monotonic.side_effect = [20, 25, 356]
             run.return_value = subprocess.CompletedProcess([], 0, b"done")
-            self.assertEqual(desk.shell("sleep 331"), "Exit 0\ndone")
+            reply = asyncio.run(desk.desk.call_tool("shell", {"command": "sleep 331", "}": "", "timeout_ms": 5000}))
+            self.assertEqual(reply.structured_content, {"result": "Exit 0\ndone"})
             self.assertIn(f"{CAP - 15:.3f}", run.call_args.args[0])
             self.assertEqual(run.call_args.kwargs["timeout"], CAP - 15 + 6)
+            for bad in ({}, {"command": 123}, {"command": None}):
+                with self.assertRaises(ToolError):
+                    asyncio.run(desk.desk.call_tool("shell", bad))
+            logged = [json.loads(line) for line in (Path(tmp) / "events.jsonl").read_text().splitlines()]
+            self.assertEqual(len(logged), 2)
+            self.assertEqual(set(logged[0]), {"id", "start", "command"})
 
     def test_process_listing_does_not_reveal_session_budget(self):
         from timesense import desk

@@ -37,17 +37,17 @@ def event_line(entry):
 
 
 class CodexTests(unittest.TestCase):
-    def replay(self, items, rows=None, *, forecast=False, agent="sol", timed_out=False, history=False):
+    def replay(self, items, rows=None, *, forecast=False, agent="sol", timed_out=False, history=False, rc=None):
         def launch(ctx, cmd, env, events, stderr):
             self.assertIn("permissions.assessment.network.enabled=false", cmd)
             disabled = {cmd[i + 1] for i, arg in enumerate(cmd) if arg == "--disable"}
             self.assertTrue({"shell_tool", "unified_exec", "code_mode"} <= disabled)
             stream = [event_line(item) for item in items]
-            if not timed_out:
+            if not timed_out and rc is None:
                 stream.append(json.dumps(dict(type="turn.completed", usage=dict(input_tokens=10))))
             events.write_text("\n".join(stream))
             stderr.write_text("")
-            return (-9, 3000.01, True) if timed_out else (0, 1, False)
+            return (-9, 3000.01, True) if timed_out else (0 if rc is None else rc, 1, False)
 
         with (tempfile.TemporaryDirectory() as tmp,
               patch("timesense.cli_adapters.resolve_binary", return_value="codex"),
@@ -81,6 +81,8 @@ class CodexTests(unittest.TestCase):
                                   ([("item.started", EXEC), pending(a)], first[:1], 0),
                                   ([EXEC, pending(a), ("item.started", WAIT)], first[:1], 0),
                                   ([EXEC, pending(a), "{"], first[:1], 0),
+                                  ([pending(a)], first[:1], 0),
+                                  ([a, pending(b)], first + second[:1], 1),
                                   ([EXEC, a, pending(b), pending(c), WAIT], first + third[:1] + second[:1], 1)):
             with self.subTest(done=done, items=items):
                 result = self.replay(items, rows, timed_out=True)
@@ -108,6 +110,8 @@ class CodexTests(unittest.TestCase):
         rows = ledger("1", a)[:1]
         quota = json.dumps(dict(type="turn.failed", error="usage limit"))
         self.assertEqual(self.replay([EXEC, pending(a), quota], rows, timed_out=True)["status"], "quota")
+        self.assertEqual(self.replay([pending(a), quota], rows, rc=1)["status"], "quota")
+        self.assertEqual(self.replay([pending(a), quota], [], rc=1)["status"], "infrastructure")
         for failed in (dict(b, status="failed"), dict(b, error={"message": "error"})):
             result = self.replay([EXEC, pending(a), failed], rows + ledger("2", b), timed_out=True)
             self.assertEqual(result["status"], "infrastructure")
@@ -134,23 +138,33 @@ class CodexTests(unittest.TestCase):
         self.assertEqual(self.replay([EXEC, WAIT], [])["status"], "infrastructure")
 
     def test_rejects_ambiguous_or_failed_shell_results(self):
-        call = shell("a")
+        call, rows = shell("a"), ledger("1", shell("a"))
         result = call["result"]
+        for extra in ({"}": ""}, {"timeout_ms": 5000, "yield_time_ms": 1000}, {"cwd": "/"}):
+            with_extra = dict(call, arguments=dict(command="pwd", **extra))
+            self.assertEqual(self.replay([EXEC, with_extra], rows)["status"], "completed")
+            self.assertEqual(self.replay([with_extra], rows)["status"], "completed")
+        self.assertEqual(self.replay([call], [dict(rows[0], extra=1), rows[1]])["status"], "infrastructure")
         for invalid in (dict(call, status="failed"), dict(call, error={"message": "error"}),
-                        dict(call, arguments=dict(command="pwd", cwd="/")),
+                        dict(call, arguments={}), dict(call, arguments=dict(command=123)),
                         dict(call, result=dict(result, isError=True)),
                         dict(call, result=dict(result, content=result["content"] * 2)),
                         dict(call, result=dict(result, structured_content=dict(result="changed")))):
             with self.subTest(invalid=invalid):
-                self.assertEqual(self.replay([EXEC, invalid], ledger("1", call))["status"], "infrastructure")
+                self.assertEqual(self.replay([EXEC, invalid], rows)["status"], "infrastructure")
+                self.assertEqual(self.replay([invalid], rows)["status"], "infrastructure")
 
     def test_progress_only_accepts_recorded_reads(self):
         read = dict(shell("a", "2", "ok"), server="history", tool="read_output")
         rows = ledger("1", read)
         for item in [read, dict(read, arguments={"id": "2"})]:
             self.assertEqual(self.replay([EXEC, item], rows, history=True)["status"], "completed")
-        for item in [shell("a", "2", "ok"), dict(read, arguments={"command": "3"})]:
+            self.assertEqual(self.replay([item], rows, history=True)["status"], "completed")
+        for item in [shell("a", "2", "ok"), dict(read, arguments={"command": "3"}),
+                     dict(read, arguments={"command": "2", "extra": True})]:
             self.assertEqual(self.replay([EXEC, item], rows, history=True)["status"], "infrastructure")
+            self.assertEqual(self.replay([item], rows, history=True)["status"], "infrastructure")
+        self.assertEqual(self.replay([pending(read)], rows[:1], history=True, timed_out=True)["status"], "infrastructure")
 
     def test_wrapped_replay_must_match_the_recorded_page(self):
         read = dict(shell("a", "5", "part"), server="history", tool="read_output")
@@ -168,4 +182,9 @@ class CodexTests(unittest.TestCase):
                 result = self.replay(items, ledger("1", call), forecast=True)
                 self.assertEqual(result["status"], "infrastructure")
         self.assertEqual(self.replay([], forecast=True)["status"], "completed")
-        self.assertEqual(self.replay([call], agent="astra")["status"], "completed")
+        self.assertEqual(self.replay([], ledger("1", call), forecast=True)["status"], "infrastructure")
+        self.assertEqual(self.replay([], agent="astra")["status"], "completed")
+        self.assertEqual(self.replay([], history=True, agent="astra")["status"], "completed")
+        self.assertEqual(self.replay([], ledger("1", call), agent="astra")["status"], "infrastructure")
+        self.assertEqual(self.replay([call], agent="astra")["status"], "infrastructure")
+        self.assertEqual(self.replay([call], ledger("1", call), agent="astra")["status"], "completed")
