@@ -2,8 +2,8 @@
 
 import subprocess
 
-from .forecast import Unavailable
-from .runner import read, run
+from timesense.forecast import Unavailable
+from timesense.runner import read, run
 
 
 def directories(root, agent, slot):

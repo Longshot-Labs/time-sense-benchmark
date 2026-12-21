@@ -39,5 +39,20 @@ old = "def pytest_unconfigure(config):\n    if getattr(config, \x27xvfb\x27, Non
 new = "import atexit as _ts_atexit\n_ts_xvfb_instances = []\ndef _ts_shutdown_xvfb():\n    while _ts_xvfb_instances:\n        _ts_xvfb_instances.pop().stop()\n_ts_atexit.register(_ts_shutdown_xvfb)\n\ndef pytest_unconfigure(config):\n    if getattr(config, \x27xvfb\x27, None) is not None:\n        _ts_xvfb_instances.append(config.xvfb)"; \
 exec("for arg in sys.argv[1:]:\n p = pathlib.Path(arg); src = p.read_text()\n if old in src: p.write_text(src.replace(old, new, 1)); py_compile.compile(str(p), doraise=True)")' \
         $(find /usr -name pytest_xvfb.py 2>/dev/null || true)
+RUN set -eu; \
+    repo=$(cd /work/repo && pwd -P); \
+    printf 'export PYTHONPATH="%s${PYTHONPATH:+:$PYTHONPATH}"\n' "$repo" > /etc/timesense-env.sh; \
+    if [ -f "$repo/pytest.ini" ] && _ao=$(grep -Em1 '^addopts[[:space:]]*=' "$repo/pytest.ini" 2>/dev/null) \
+        && { printf '%s' "$_ao" | grep -Eq '(^|[=[:space:]])--faulthandler-timeout' \
+        || { printf '%s' "$_ao" | grep -Eq '(^|[=[:space:]])--strict([[:space:]]|$)' \
+        && python3 -c 'import _pytest.deprecated as d; raise SystemExit(0 if hasattr(d, "STRICT_OPTION") else 1)' 2>/dev/null; }; }; then \
+        printf 'case " ${PYTEST_ADDOPTS:-} " in *" --override-ini=addopts="*|*" -o addopts="*) ;; *) export PYTEST_ADDOPTS="${PYTEST_ADDOPTS:+${PYTEST_ADDOPTS} }--override-ini=addopts=" ;; esac\n' >> /etc/timesense-env.sh; \
+    fi; \
+    if [ -f "$repo/qutebrowser/qt/machinery.py" ] \
+        && grep -q '^_DEFAULT_WRAPPER = "PyQt5"' "$repo/qutebrowser/qt/machinery.py" \
+        && python3 -c 'import importlib.util as u; raise SystemExit(0 if u.find_spec("PyQt6") and not u.find_spec("PyQt5") else 1)' 2>/dev/null; then \
+        printf 'export QUTE_QT_WRAPPER="${QUTE_QT_WRAPPER:-PyQt6}" PYTEST_QT_API="${PYTEST_QT_API:-pyqt6}"\n' >> /etc/timesense-env.sh; \
+    fi; \
+    chmod 0644 /etc/timesense-env.sh
 USER 1000:1000
 ENV QT_QPA_PLATFORM="xcb;offscreen"

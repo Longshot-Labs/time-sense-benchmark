@@ -4,8 +4,8 @@ from collections import defaultdict
 from itertools import accumulate
 from statistics import median
 
-from .baselines import roster
-from .receipts import require
+from timesense.experiments.baselines import roster
+from timesense.reporting.receipts import require
 
 
 def calls(row):

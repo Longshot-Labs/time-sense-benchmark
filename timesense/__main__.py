@@ -5,11 +5,12 @@ import json
 import os
 from pathlib import Path
 
-from . import catalog, runner, sandbox
-from .cases import registry
-from .clients import MODELS
-from .export import export_runs
-from .forecast import request
+from timesense import runner, sandbox
+from timesense.benchmarks import catalog
+from timesense.benchmarks.cases import registry
+from timesense.forecast import request
+from timesense.models.clients import MODELS
+from timesense.reporting.export import export_runs
 
 
 def main():

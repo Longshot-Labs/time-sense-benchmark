@@ -1,7 +1,7 @@
 import unittest
 
-from timesense.baselines import SYSTEMS
-from timesense.timing import check_schedule, describe, shell_seconds
+from timesense.experiments.baselines import SYSTEMS
+from timesense.reporting.timing import check_schedule, describe, shell_seconds
 
 
 def example(agent, start, end):

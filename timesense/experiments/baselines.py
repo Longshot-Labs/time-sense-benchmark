@@ -3,8 +3,8 @@
 import math
 from statistics import mean, median
 
-from .clients import MODELS
-from .forecast import CHECKPOINTS, HORIZONS, trial_checkpoints
+from timesense.forecast import CHECKPOINTS, HORIZONS, trial_checkpoints
+from timesense.models.clients import MODELS
 
 MARKS = (0, *CHECKPOINTS)
 SYSTEMS = tuple(MODELS)

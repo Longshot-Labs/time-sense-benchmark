@@ -1,6 +1,6 @@
 """Run signed-in CLIs in an empty workspace with only the declared MCP tools.
 
-The Antigravity hooks also run this file directly from the temporary workspace.
+The Antigravity hooks also run this module via python -m from the temporary workspace.
 """
 
 import json
@@ -265,7 +265,8 @@ def run_antigravity(ctx: dict[str, Any]) -> dict[str, Any]:
     )
     hook = {
         "type": "command",
-        "command": shlex.join([sys.executable, str(Path(__file__).resolve()), "agy-hook", str(spec_path)]),
+        "command": shlex.join(["env", f"PYTHONPATH={Path(__file__).resolve().parents[2]}",
+                               sys.executable, "-m", "timesense.models.cli_adapters", "agy-hook", str(spec_path)]),
         "timeout": 10,
     }
     write_json(
@@ -356,6 +357,16 @@ def run_antigravity(ctx: dict[str, Any]) -> dict[str, Any]:
                     observed=observed, attested_models=seen_models, gate_present=gate_started)
 
 
+def _claude_unavailable(event):
+    """Require both a failed tool result and the CLI's matching non-dispatch record."""
+    content = (event.get("message") or {}).get("content") or []
+    errors = {p.get("tool_use_id") for p in content if isinstance(p, dict)
+              and p.get("type") == "tool_result" and p.get("is_error") is True}
+    return {m["id"] for m in event.get("tool_result_meta") or []
+            if isinstance(m, dict) and m.get("call_ended") == "target_unavailable"
+            and m.get("id") and m["id"] in errors}
+
+
 def run_claude(ctx: dict[str, Any]) -> dict[str, Any]:
     claude_bin = resolve_binary("claude")
     requested = ctx["model"]
@@ -366,6 +377,8 @@ def run_claude(ctx: dict[str, Any]) -> dict[str, Any]:
         CLAUDE_CODE_DISABLE_AUTO_MEMORY="1",
         CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1",
         CLAUDE_CODE_DISABLE_BACKGROUND_TASKS="1",
+        # A silent command can use the remaining session, just as on other CLIs.
+        CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT="0",
         MCP_TOOL_TIMEOUT=str(MCP_TIMEOUT_SECONDS * 1000),
         ENABLE_TOOL_SEARCH="false",
         DISABLE_AUTOUPDATER="1",
@@ -396,7 +409,8 @@ def run_claude(ctx: dict[str, Any]) -> dict[str, Any]:
     res_ev: dict[str, Any] = {}
     rate_info: dict[str, Any] = {}
     observed: set[str] = set()
-    calls: list[str] = []
+    attempts: list[tuple[str | None, str]] = []
+    unavailable: set[str] = set()
     assistant_errors: list[str] = []
 
     for ev in _iter_jsonl(events_path):
@@ -412,12 +426,23 @@ def run_claude(ctx: dict[str, Any]) -> dict[str, Any]:
                 assistant_errors.append(str(ev["error"]))
             for part in msg.get("content") or []:
                 if isinstance(part, dict) and part.get("type") == "tool_use":
-                    calls.append(str(part.get("name", "")))
+                    attempts.append((part.get("id"), str(part.get("name", ""))))
+        elif kind == "user":
+            unavailable.update(_claude_unavailable(ev))
         elif kind == "rate_limit_event":
             rate_info = ev.get("rate_limit_info") or rate_info
         elif kind == "result":
             res_ev = ev
 
+    # Claude sometimes writes server:tool and then retries with server__tool.
+    # Keep the original tool allowlist. Never dispatch or alias a misspelling.
+    counts = Counter(key for key, _ in attempts)
+    calls = []
+    for key, name in attempts:
+        if (name == "mcp__desk:shell" and "mcp__desk__shell" in allowed_names
+                and key in unavailable and counts[key] == 1):
+            continue
+        calls.append(name)
     reports = " ".join(
         [
             str(res_ev.get("subtype", "")),
@@ -464,7 +489,7 @@ def run_claude(ctx: dict[str, Any]) -> dict[str, Any]:
 def _codex_calls_match(activity: list[tuple[str, dict[str, Any]]], path: Path,
                        tools: dict[str, list[str]], *, allow_pending: bool = False) -> bool:
     """Reconcile direct and exec/wait-wrapped Codex MCP calls against the host ledger."""
-    from .history import OutputRead
+    from timesense.models.history import OutputRead
 
     history = "history" in tools
     started, completed, calls = {}, set(), Counter()
@@ -555,6 +580,8 @@ def run_codex(ctx: dict[str, Any]) -> dict[str, Any]:
     for name, spec in ctx["servers"].items():
         conf[f"mcp_servers.{name}.command"] = spec["command"]
         conf[f"mcp_servers.{name}.args"] = spec["args"]
+        for env_key, env_val in spec.get("env", {}).items():
+            conf[f"mcp_servers.{name}.env.{env_key}"] = env_val
         conf[f"mcp_servers.{name}.env_vars"] = ["DOCKER_CONTEXT", "DOCKER_HOST", "DOCKER_CONFIG"]
         conf[f"mcp_servers.{name}.required"] = True
         conf[f"mcp_servers.{name}.enabled_tools"] = ctx["tools"][name]
@@ -645,7 +672,7 @@ def run_opencode(ctx: dict[str, Any]) -> dict[str, Any]:
     allowed = {f"{server}_{tool}": "allow" for server, tools in ctx["tools"].items() for tool in tools}
     servers = {
         name: dict(type="local", command=[spec["command"], *spec["args"]],
-                   environment={"HOME": str(Path.home())}, timeout=MCP_TIMEOUT_SECONDS * 1000)
+                   environment={**spec.get("env", {}), "HOME": str(Path.home())}, timeout=MCP_TIMEOUT_SECONDS * 1000)
         for name, spec in ctx["servers"].items()
     }
     config = dict(enabled_providers=["opencode-go"], autoupdate=False, share="disabled", snapshot=False,

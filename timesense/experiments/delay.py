@@ -4,8 +4,8 @@ from collections import Counter, defaultdict
 from decimal import Decimal
 from statistics import median
 
-from .baselines import active, checkpoints_for
-from .forecast import trial_checkpoints
+from timesense.experiments.baselines import active, checkpoints_for
+from timesense.forecast import trial_checkpoints
 
 DELAY = 75
 SLOWER = 30

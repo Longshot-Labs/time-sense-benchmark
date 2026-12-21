@@ -6,10 +6,17 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from .cases import ROOT, sha
+from timesense.benchmarks.cases import ROOT, sha
 
-SUITE = ROOT / "tasks/swe-bench-pro-v2"
-SOURCE = ROOT / "jobs/swe-pro-src"
+# Wheels bundle read-only assets beside this module. Keep all runs and downloads
+# in the user's working directory, or in the checkout for editable installs.
+SUITE = Path(__file__).with_name("swe-bench-pro-v2")
+if SUITE.is_dir():
+    WORKSPACE = Path.cwd()
+else:
+    WORKSPACE = ROOT
+    SUITE = ROOT / "tasks" / SUITE.name
+SOURCE = WORKSPACE / "jobs/swe-pro-src"
 UPSTREAM = "https://github.com/scaleapi/SWE-bench_Pro-os"
 REVISION = "66f92766bba642462d4bbe5479e83f91f9211862"
 TICKETS = f"{UPSTREAM}/blob/{REVISION}/v2/tasks"
@@ -90,6 +97,8 @@ def generate(v2):
 
 
 if __name__ == "__main__":
+    if SUITE.parent != ROOT / "tasks":
+        raise SystemExit("Rebuild the catalog from a source checkout.")
     rows = list(generate(SOURCE / "v2"))
     with (SUITE / "cases.csv").open("w", newline="") as output:
         writer = csv.DictWriter(output, fieldnames=rows[0], lineterminator="\n")

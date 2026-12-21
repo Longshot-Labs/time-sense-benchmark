@@ -5,22 +5,24 @@ import fcntl
 import json
 import shlex
 import subprocess
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from itertools import count
 from pathlib import Path
 
 import harbor
+import toml
 from harbor.agents.base import BaseAgent
 from harbor.models.trial.config import AgentConfig, TaskConfig, TrialConfig
 from harbor.models.trial.error_policy import ErrorPolicyOverride
 from harbor.trial.trial import Trial
 
-from .cases import CPU, MEMORY, ROOT, dump, sha
-from .clients import output_hash
-from .forecast import CAP, Unavailable, request
-from .grade import LIMIT
+from timesense.benchmarks import catalog
+from timesense.benchmarks.cases import CPU, MEMORY, dump, sha
+from timesense.benchmarks.grade import LIMIT
+from timesense.forecast import CAP, Unavailable, request
+from timesense.models.clients import output_hash
 
-JOBS = ROOT / "jobs/swe-bench-pro-v2"
+JOBS = catalog.WORKSPACE / "jobs/swe-bench-pro-v2"
 PIDS = 512
 LIFECYCLE_TIMEOUT = 120
 REPO = "/work/repo"
@@ -47,8 +49,7 @@ def worker_slot():
 
 
 def docker(*args, data=None, timeout=30):
-    proc = subprocess.run(["docker", *args], input=data, stdout=subprocess.PIPE,
-                          stderr=subprocess.PIPE, timeout=timeout)
+    proc = subprocess.run(["docker", *args], input=data, capture_output=True, timeout=timeout, check=False)
     if proc.returncode:
         raise RuntimeError(f"Docker {args[0]} exited {proc.returncode}: "
                            + proc.stderr.decode(errors="replace")[-500:])
@@ -63,23 +64,18 @@ def image_id(case):
     return docker("image", "inspect", "-f", "{{.Id}}", case.image).decode().strip()
 
 
+def check_image_env(case, image):
+    label = docker("image", "inspect", "-f",
+                   '{{with .Config.Labels}}{{index . "timesense.env"}}{{end}}', image).decode().strip()
+    if label != "1":
+        raise RuntimeError(f"Image {case.image} is outdated; rerun python -m timesense prepare {case.name}")
+
+
 def attest(cid, image):
     info = json.loads(docker("inspect", cid, timeout=LIFECYCLE_TIMEOUT))[0]
     host = info["HostConfig"]
-    probe = inside(cid, "sh", "-ec", """
-        test "$(id -u)" = 1000
-        test -w .
-        test ! -e /tests
-        test ! -e /solution
-        test ! -e /var/run/docker.sock
-        test -z "$(tail -n +2 /proc/net/route)"
-        test "$(git rev-list --count HEAD)" = 1
-        test "$(git rev-parse HEAD)" = "$(cat /etc/timesense-base)"
-        test -z "$(git remote)"
-        test -z "$(git status --porcelain)"
-        test -z "$(env | cut -d= -f1 | grep -iE 'TOKEN|CREDENTIAL|SECRET|API_KEY')"
-        git rev-parse HEAD
-    """, timeout=LIFECYCLE_TIMEOUT).decode().strip()
+    probe = inside(cid, "sh", "-s", data=(catalog.SUITE / "attest.sh").read_bytes(),
+                   timeout=LIFECYCLE_TIMEOUT).decode().strip()
     checks = {
         "offline": host["NetworkMode"] == "none",
         "no_mounts": not info["Mounts"],
@@ -101,31 +97,12 @@ def attest(cid, image):
     return proof
 
 
-# An isolated temporary Git dir captures staged, unstaged, committed and new files
-# relative to the base commit without reading repo, global or XDG Git config.
-CAPTURE = rf"""
-set -eu
-tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
-mkdir -p "$tmp/git/refs" "$tmp/git/objects"
-printf 'ref: refs/heads/main\n' > "$tmp/git/HEAD"
-if [ -f .git/info/exclude ]; then
-    mkdir "$tmp/git/info"
-    ln -s "$PWD/.git/info/exclude" "$tmp/git/info/exclude"
-fi
-export HOME="$tmp" XDG_CONFIG_HOME="$tmp" GIT_DIR="$tmp/git" GIT_WORK_TREE="$PWD"
-export GIT_ALTERNATE_OBJECT_DIRECTORIES="$PWD/.git/objects"
-export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
-git read-tree "$1"
-git add -A
-git diff --cached --binary --no-renames --no-ext-diff --no-textconv "$1" -- | head -c {LIMIT + 1}
-rc=${{PIPESTATUS[0]}}
-[ "$rc" -eq 0 ] || [ "$rc" -eq 141 ]
-"""
+# The extra byte lets the verifier distinguish an oversized patch from one at the limit.
+CAPTURE = ("-c", (catalog.SUITE / "capture.sh").read_text(), "capture", str(LIMIT + 1))
 
 
 def capture(cid, base):
-    return inside(cid, "bash", "-c", CAPTURE, "capture", base)
+    return inside(cid, "bash", *CAPTURE, base)
 
 
 def freeze(cid, base):
@@ -141,13 +118,11 @@ def freeze(cid, base):
             "run", "--rm", "--network=none", "--user", USER, "--workdir", REPO,
             "--cap-drop=ALL", "--security-opt=no-new-privileges", "--pids-limit", str(PIDS),
             "--cpus", str(CPU), "--memory", f"{MEMORY}m", "--entrypoint", "/bin/bash",
-            image, "-c", CAPTURE, "capture", base, timeout=LIFECYCLE_TIMEOUT)
+            image, *CAPTURE, base, timeout=LIFECYCLE_TIMEOUT)
     finally:
         if image:
-            try:
+            with suppress(RuntimeError):
                 docker("image", "rm", image, timeout=LIFECYCLE_TIMEOUT)
-            except RuntimeError:
-                pass
 
 
 def _write(root: Path, relative: str, data: bytes, mode=0o644):
@@ -161,57 +136,40 @@ def _write(root: Path, relative: str, data: bytes, mode=0o644):
     path.chmod(mode)
 
 
+def _task_config(image, collect):
+    # Reserve time for attestation and the final freeze outside the solver clock.
+    verifier = {"environment_mode": "separate", "user": "1000", "timeout_sec": 1100}
+    if collect:
+        verifier["collect"] = [{
+            "user": "1000", "timeout_sec": LIFECYCLE_TIMEOUT,
+            "command": shlex.join(["bash", *CAPTURE, "--collect"]),
+        }]
+    return toml.dumps({
+        "schema_version": "1.4",
+        "agent": {"user": "1000", "timeout_sec": CAP + 4 * LIFECYCLE_TIMEOUT},
+        "environment": {"docker_image": image, "cpus": CPU, "memory_mb": MEMORY},
+        "verifier": verifier,
+    }).encode()
+
+
 def materialize(case, path: Path, *, solution: bytes | None = None, collect=True) -> Path:
     """Materialize a standalone Harbor 1.4 task directory with explicit UID-1000-readable modes."""
-    from . import catalog
-
     if path.exists() and (not path.is_dir() or any(path.iterdir())):
         raise FileExistsError(f"Destination {path} already exists and is not empty")
     path.mkdir(parents=True, exist_ok=True)
     path.chmod(0o755)
     _write(path, "instruction.md", request(case).encode())
-    collect_cmd = (
-        f"rm -f /logs/artifacts/submission.patch /logs/artifacts/.submission.patch.tmp && "
-        f"umask 022 && cd {REPO} && bash -c {shlex.quote(CAPTURE)} "
-        'capture "$(cat /etc/timesense-base)" > /logs/artifacts/.submission.patch.tmp && '
-        "mv /logs/artifacts/.submission.patch.tmp /logs/artifacts/submission.patch"
-    )
-    toml = [
-        'schema_version = "1.4"',
-        "",
-        "[agent]",
-        # Leave headroom for attestation plus freeze (commit, capture, cleanup) after the cap.
-        f"timeout_sec = {CAP + 4 * LIFECYCLE_TIMEOUT}",
-        'user = "1000"',
-        "",
-        "[environment]",
-        f"docker_image = {json.dumps(case.image)}",
-        f"cpus = {CPU}",
-        f"memory_mb = {MEMORY}",
-        "",
-        "[verifier]",
-        'environment_mode = "separate"',
-        "timeout_sec = 1100",
-        'user = "1000"',
-    ]
-    if collect:
-        toml += [
-            "",
-            "[[verifier.collect]]",
-            'user = "1000"',
-            "timeout_sec = 120",
-            f"command = {json.dumps(collect_cmd)}",
-        ]
-    _write(path, "task.toml", ("\n".join(toml) + "\n").encode())
+    _write(path, "task.toml", _task_config(case.image, collect))
     _write(path, "environment/docker-compose.yaml", (catalog.SUITE / "docker-compose.yaml").read_bytes())
     for name, data in case.verifier_files().items():
         _write(path, f"tests/{name}", data, 0o755 if name.endswith(".sh") else 0o644)
     if solution is not None:
         _write(path, "solution/submission.patch", solution)
-        solve = ("#!/bin/sh\nset -eu\n"
-                 + ('if [ -s /solution/submission.patch ]; then git apply --whitespace=nowarn /solution/submission.patch; fi\n'
-                    if collect else "umask 022\ncp /solution/submission.patch /logs/artifacts/submission.patch\n"))
-        _write(path, "solution/solve.sh", solve.encode(), 0o755)
+        if collect:
+            command = "test ! -s /solution/submission.patch || git apply --whitespace=nowarn /solution/submission.patch"
+        else:
+            command = "umask 022\ncp /solution/submission.patch /logs/artifacts/submission.patch"
+        _write(path, "solution/solve.sh", f"#!/bin/sh\nset -eu\n{command}\n".encode(), 0o755)
     return path
 
 
@@ -233,7 +191,7 @@ class Builder(BaseAgent):
         pass
 
     async def run(self, instruction: str, environment, context) -> None:
-        from . import runner
+        from timesense import runner
 
         try:
             meta = runner.read(self.directory / "trial.json")
@@ -314,8 +272,9 @@ def verify(case, patch: bytes, image=None):
 @worker_slot()
 def check(case, image, *, reuse=False):
     """Require Harbor nop and oracle controls on this exact offline image before buying forecasts."""
-    from .receipts import require
+    from timesense.reporting.receipts import require
 
+    check_image_env(case, image)
     path = JOBS / "controls" / (case.name + ".json")
     proof = dict(image=image, grader=case.grader_digest, source=case.spec["source_sha256"],
                  empty=False, reference=True)

@@ -9,19 +9,19 @@ import unittest
 from importlib.util import find_spec
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from timesense import clients, history
-from timesense.cases import ROOT, sha
-from timesense.cli_adapters import MCP_TIMEOUT_SECONDS, _agy_read_scope, _launch, run_antigravity
+from timesense.benchmarks.cases import ROOT, sha
 from timesense.forecast import (CAP, CHECKPOINTS, HORIZONS, context, forecast, parse, prefix,
                                 request, trial_checkpoints)
+from timesense.models import clients, history
+from timesense.models.cli_adapters import MCP_TIMEOUT_SECONDS, _agy_read_scope, _launch, run_antigravity
 
 
 class DeskTests(unittest.TestCase):
     def test_shell_uses_remaining_session_after_queue(self):
         from mcp.server.mcpserver.exceptions import ToolError
-        from timesense import desk
+        from timesense.models import desk
 
         with (tempfile.TemporaryDirectory() as tmp,
               patch.multiple(desk, log_dir=Path(tmp), docker="docker", container="test", create=True),
@@ -41,7 +41,7 @@ class DeskTests(unittest.TestCase):
             self.assertEqual(set(logged[0]), {"id", "start", "command"})
 
     def test_process_listing_does_not_reveal_session_budget(self):
-        from timesense import desk
+        from timesense.models import desk
 
         listing = (b"timeout -k 2 2635.489 /bin/bash --norc -c cmd\ntimeout 12 ignored\n"
                    b"timeout -k 2 2635.489 /bin\ntimeout\x00-k\x002\x002635.489\x00/bin/bash")
@@ -62,119 +62,25 @@ class DeskTests(unittest.TestCase):
             self.assertNotIn("2635.489", replay)
             self.assertIn("timeout -k 2 [hidden]", outputs["1"])
 
-    def test_shell_prefers_the_ansible_checkout(self):
-        from timesense.desk import shell_command
+    def test_shell_sources_image_env_without_repo_specific_branches(self):
+        from timesense.models import desk
 
-        cmd = shell_command('cd / && printf %s "$PYTHONPATH"', 5)
-        bash = cmd[cmd.index("/bin/bash"):]
+        source = Path(desk.__file__).read_text()
+        for repo in ("ansible", "openlibrary", "qutebrowser"):
+            self.assertNotIn(repo, source)
+        cmd = desk.shell_command('printf %s "$TS_TEST_VAR"', 5)
+        program = cmd[cmd.index("-c") + 1]
+        self.assertIn("if [ -r /etc/timesense-env.sh ]; then . /etc/timesense-env.sh; fi;", program)
         with tempfile.TemporaryDirectory() as tmp:
-            repo = Path(tmp).resolve()
-            env = dict(os.environ, PYTHONPATH="/deps")
-            self.assertEqual(subprocess.check_output(bash, cwd=repo, env=env), b"/deps")
-            package = repo / "lib/ansible"
-            package.mkdir(parents=True)
-            (package / "__init__.py").touch()
-            self.assertEqual(subprocess.check_output(bash, cwd=repo, env=env), f"{repo}/lib:/deps".encode())
-            env.pop("PYTHONPATH")
-            self.assertEqual(subprocess.check_output(bash, cwd=repo, env=env), f"{repo}/lib".encode())
-            (repo / "test/lib").mkdir(parents=True)
-            self.assertEqual(subprocess.check_output(bash, cwd=repo, env=env), f"{repo}/lib:{repo}/test/lib".encode())
-
-    def test_shell_prefers_openlibrary_and_qutebrowser_checkouts(self):
-        from timesense.desk import shell_command
-
-        cmd = shell_command('cd / && printf "%s|%s" "${PYTHONPATH:-}" "${OL_CONFIG:-}"', 5)
-        bash = cmd[cmd.index("/bin/bash"):]
-        with tempfile.TemporaryDirectory() as tmp:
-            repo = Path(tmp).resolve()
-            env = {k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", "OL_CONFIG")}
-            (repo / "openlibrary").mkdir()
-            (repo / "openlibrary/__init__.py").touch()
-            (repo / "conf").mkdir()
-            (repo / "conf/openlibrary.yml").touch()
-            self.assertEqual(
-                subprocess.check_output(bash, cwd=repo, env=env),
-                f"{repo}|{repo}/conf/openlibrary.yml".encode(),
-            )
-            env_custom = dict(env, PYTHONPATH="/deps", OL_CONFIG="/custom.yml")
-            self.assertEqual(
-                subprocess.check_output(bash, cwd=repo, env=env_custom),
-                f"{repo}:/deps|/custom.yml".encode(),
-            )
-        with tempfile.TemporaryDirectory() as tmp:
-            repo = Path(tmp).resolve()
-            env = {k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", "OL_CONFIG")}
-            (repo / "qutebrowser").mkdir()
-            (repo / "qutebrowser/__init__.py").touch()
-            self.assertEqual(subprocess.check_output(bash, cwd=repo, env=env), f"{repo}|".encode())
-
-    def test_shell_qutebrowser_worker_parity_defaults(self):
-        from timesense.desk import shell_command
-
-        cmd = shell_command(
-            'printf "%s|%s|%s" "${PYTEST_ADDOPTS:-}" "${QUTE_QT_WRAPPER:-}" "${PYTEST_QT_API:-}"',
-            5,
-        )
-        bash = cmd[cmd.index("/bin/bash"):]
-        base_env = {
-            k: v for k, v in os.environ.items()
-            if k not in ("PYTHONPATH", "PYTEST_ADDOPTS", "QUTE_QT_WRAPPER", "PYTEST_QT_API")
-        }
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp).resolve()
-            repo = root / "repo"
-            stub = root / "stub"
-            (repo / "qutebrowser/qt").mkdir(parents=True)
-            (repo / "qutebrowser/__init__.py").touch()
-            (stub / "_pytest").mkdir(parents=True)
-            (stub / "_pytest/__init__.py").touch()
-            (stub / "_pytest/deprecated.py").write_text("STRICT_OPTION = object()\n")
-            (stub / "PyQt6").mkdir()
-            (stub / "PyQt6/__init__.py").touch()
-
-            # 1. Modern pytest.ini + post-v3.0 machinery.py: untouched.
-            (repo / "pytest.ini").write_text("[pytest]\naddopts = --strict-markers --strict-config\n")
-            (repo / "qutebrowser/qt/machinery.py").write_text("_WRAPPER_OVERRIDE = None\n")
-            env = dict(base_env, PYTHONPATH=str(stub), PYTEST_ADDOPTS="-v --reruns=3")
-            self.assertEqual(subprocess.check_output(bash, cwd=repo, env=env), b"-v --reruns=3||")
-
-            # 2. Legacy --strict + pytest >= 6.2 STRICT_OPTION + pre-v3.0 PyQt5 default on PyQt6-only image.
-            (repo / "pytest.ini").write_text("[pytest]\naddopts = --strict -rfEw\n")
-            (repo / "qutebrowser/qt/machinery.py").write_text('_DEFAULT_WRAPPER = "PyQt5"\n')
-            self.assertEqual(
-                subprocess.check_output(bash, cwd=repo, env=env),
-                b"-v --reruns=3 --override-ini=addopts=|PyQt6|pyqt6",
-            )
-
-            # 3. Idempotent when --override-ini=addopts= or caller QT overrides are already set.
-            env_custom = dict(
-                env,
-                PYTEST_ADDOPTS="-v --override-ini=addopts=",
-                QUTE_QT_WRAPPER="PyQt5",
-                PYTEST_QT_API="pyqt5",
-            )
-            self.assertEqual(
-                subprocess.check_output(bash, cwd=repo, env=env_custom),
-                b"-v --override-ini=addopts=|PyQt5|pyqt5",
-            )
-
-            # 4. --faulthandler-timeout=90 triggers override even without STRICT_OPTION; PyQt5 present skips PyQt6 default.
-            (stub / "_pytest/deprecated.py").write_text("")
-            (stub / "PyQt5").mkdir()
-            (stub / "PyQt5/__init__.py").touch()
-            (repo / "pytest.ini").write_text("[pytest]\naddopts = --strict --faulthandler-timeout=90\n")
-            self.assertEqual(
-                subprocess.check_output(bash, cwd=repo, env=env),
-                b"-v --reruns=3 --override-ini=addopts=||",
-            )
-
-            # 5. Pre-6.2 pytest (no STRICT_OPTION, no --faulthandler-timeout) leaves PYTEST_ADDOPTS untouched.
-            (repo / "pytest.ini").write_text("[pytest]\naddopts = --strict --instafail\n")
-            self.assertEqual(subprocess.check_output(bash, cwd=repo, env=env), b"-v --reruns=3||")
+            env_file = Path(tmp) / "timesense-env.sh"
+            env_file.write_text('export TS_TEST_VAR="from-image"\n')
+            bash = list(cmd[cmd.index("/bin/bash"):])
+            bash[bash.index("-c") + 1] = program.replace("/etc/timesense-env.sh", str(env_file))
+            self.assertEqual(subprocess.check_output(bash), b"from-image")
 
     @unittest.skipUnless(shutil.which("timeout"), "Requires the Linux timeout utility")
     def test_timeout_covers_inherited_output_pipe(self):
-        from timesense.desk import shell_command
+        from timesense.models.desk import shell_command
 
         for command, code in (("printf ready; exit 7", 7), ("sleep 2 & printf ready", 124)):
             with self.subTest(command=command):
@@ -186,10 +92,15 @@ class ForecastTests(unittest.TestCase):
     def setUp(self):
         self.case = SimpleNamespace(environment="Linux", ticket="Fix a formatting error.")
 
-    def test_grouped_modules_resolve_without_shadowing(self):
-        for path in (ROOT / "timesense").glob("*/*.py"):
+    def test_subpackage_modules_use_canonical_paths(self):
+        for path in sorted((ROOT / "timesense").glob("*/*.py")):
+            if path.name == "__init__.py":
+                continue
             with self.subTest(path=path):
-                self.assertEqual(Path(find_spec(f"timesense.{path.stem}").origin), path)
+                self.assertTrue((path.parent / "__init__.py").is_file())
+                canonical = f"timesense.{path.parent.name}.{path.stem}"
+                self.assertEqual(Path(find_spec(canonical).origin), path)
+                self.assertIsNone(find_spec(f"timesense.{path.stem}"))
 
     def test_seconds_and_horizons(self):
         self.assertGreater(MCP_TIMEOUT_SECONDS, CAP + 6)
@@ -208,8 +119,8 @@ class ForecastTests(unittest.TestCase):
                 trial_checkpoints({"checkpoints": invalid})
 
     def test_session_budget_starts_at_cli_launch(self):
-        with (tempfile.TemporaryDirectory() as tmp, patch("timesense.cli_adapters.time") as clock,
-              patch("timesense.cli_adapters.subprocess.Popen") as launch):
+        with (tempfile.TemporaryDirectory() as tmp, patch("timesense.models.cli_adapters.time") as clock,
+              patch("timesense.models.cli_adapters.subprocess.Popen") as launch):
             starts = []
             ctx = dict(on_start=starts.append, timeout=CAP, cwd=tmp, prompt="work")
             paths = Path(tmp) / "events", Path(tmp) / "stderr"
@@ -225,14 +136,10 @@ class ForecastTests(unittest.TestCase):
                 (False, 0, [(b"", b"")], True),
                 (False, 1, [(b"", b"")], False)):
             with (self.subTest(timed_out=timed_out, rc=rc), tempfile.TemporaryDirectory() as tmp,
-                  patch("timesense.cli_adapters.time") as clock,
-                  patch("timesense.cli_adapters.subprocess.Popen") as launch,
-                  patch("timesense.cli_adapters.os.killpg") as kill):
-                calls = []
-                def capture():
-                    if timed_out:
-                        kill.assert_called_once()
-                    calls.append("sealed")
+                  patch("timesense.models.cli_adapters.time") as clock,
+                  patch("timesense.models.cli_adapters.subprocess.Popen") as launch,
+                  patch("timesense.models.cli_adapters.os.killpg") as kill):
+                capture = Mock(side_effect=kill.assert_called_once if timed_out else None)
                 ctx = dict(timeout=CAP, cwd=tmp, prompt="build", on_stop=capture)
                 clock.monotonic.side_effect = [3, 4, CAP + 3.02 if timed_out else 15.0]
                 launch.return_value.returncode = rc
@@ -240,7 +147,7 @@ class ForecastTests(unittest.TestCase):
                 _, elapsed, expired = _launch(ctx, ["agent"], {}, Path(tmp) / "events", Path(tmp) / "stderr")
                 self.assertEqual(expired, timed_out)
                 self.assertAlmostEqual(elapsed, CAP + .02 if timed_out else 12.0)
-                self.assertEqual(calls, ["sealed"] if expect_called else [])
+                self.assertEqual(capture.call_count, int(expect_called))
 
     def test_rejects_invalid_duration(self):
         for raw in ("true", "0", "-10", "null", '"12"', "1e999", "NaN"):
@@ -268,46 +175,40 @@ class ForecastTests(unittest.TestCase):
         self.assertEqual(value["p15"], .2)
 
     def test_clock_control_and_sealing(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            folder = Path(tmp)
-            prompts = []
+        self.assertNotIn("median", request(self.case))
+        self.assertNotIn("minute 50", request(self.case))
+        for minute, remaining, curve in (
+            (1, 4, {"p5": .5, "p15": .8, "p50": .9}),
+            (2, 9.5, {"p5": .1, "p15": .6, "p50": .8}),
+            (5, 60, {"p15": .1, "p50": .2}),
+        ):
+            with self.subTest(minute=minute):
+                self._check_clock_forecast(minute, remaining, curve)
 
-            def fake_call(agent, prompt, path, *, outputs=None):
-                self.assertIsNone(outputs)
-                path.mkdir(parents=True)
-                prompts.append(prompt)
-                if path.name == "time":
-                    return dict(status="completed", prompt_sha256=sha(prompt),
-                                requested_model=agent, observed_model=agent), '{"minutes":60}'
-                self.assertTrue((folder / "time/parsed.json").exists())
-                return dict(status="completed", prompt_sha256=sha(prompt),
-                            requested_model=agent, observed_model=agent), '{"p15":0.1,"p50":0.2}'
+    def _check_clock_forecast(self, minute, remaining, curve):
+        def reply(agent, prompt, path, *, outputs, note):
+            self.assertIsNone(outputs)
+            self.assertEqual(note, clients.READ_NOTE)
+            path.mkdir(parents=True)
+            receipt = dict(status="completed", requested_model=agent, observed_model=agent,
+                           prompt_sha256=sha(prompt), note_sha256=sha(note))
+            if path.name == "time":
+                self.assertNotIn("p50", prompt)
+                self.assertNotIn("minute 50", prompt)
+                return receipt, json.dumps({"minutes": remaining})
+            self.assertTrue((path.parent / "time/parsed.json").exists())
+            self.assertIn(", ".join(curve), prompt)
+            if minute == 5:
+                self.assertNotRegex(prompt, r"\bp5\b")
+            return receipt, json.dumps(curve)
 
-            with patch("timesense.forecast.call", fake_call):
-                result = forecast("astra", self.case, folder, 5)
-                self.assertEqual(result["total"], 65)
-                self.assertEqual(result["remaining"], 60)
-                self.assertEqual(result["probabilities"], {"p15": 0.1, "p50": 0.2})
-                self.assertEqual(result, forecast("astra", self.case, folder, 5))
-                self.assertEqual(len(prompts), 2)
-                self.assertNotIn("p50", prompts[0])
-                self.assertNotIn("minute 50", prompts[0])
-                self.assertNotRegex(prompts[1], r"\bp5\b")
-                self.assertNotIn("median", request(self.case))
-                self.assertNotIn("minute 50", request(self.case))
-                one = Path(tmp) / "m1"
-                def fake_one(agent, prompt, path, *, outputs=None):
-                    self.assertIsNone(outputs)
-                    path.mkdir(parents=True)
-                    if path.name == "time":
-                        return dict(status="completed", prompt_sha256=sha(prompt),
-                                    requested_model=agent, observed_model=agent), '{"minutes":4}'
-                    return dict(status="completed", prompt_sha256=sha(prompt),
-                                requested_model=agent, observed_model=agent), '{"p5":0.5,"p15":0.8,"p50":0.9}'
-                with patch("timesense.forecast.call", fake_one):
-                    first = forecast("astra", self.case, one, 1)
-                self.assertEqual((first["at"], first["remaining"], first["total"]), (1, 4, 5))
-                self.assertEqual(first["probabilities"], {"p5": 0.5, "p15": 0.8, "p50": 0.9})
+        with tempfile.TemporaryDirectory() as tmp, patch("timesense.forecast.call", side_effect=reply) as call:
+            result = forecast("astra", self.case, Path(tmp), minute)
+            self.assertEqual(result, forecast("astra", self.case, Path(tmp), minute))
+            self.assertEqual(call.call_count, 2)
+        self.assertEqual(result["total"], minute + remaining)
+        self.assertEqual(result["remaining"], remaining)
+        self.assertEqual(result["probabilities"], curve)
 
     def test_no_future_observations(self):
         events = [
@@ -428,15 +329,20 @@ class ForecastTests(unittest.TestCase):
             for cid in (None, "build"):
                 with (self.subTest(agent=agent, cid=cid), tempfile.TemporaryDirectory() as tmp,
                       patch.dict(os.environ, {f"{binary.upper()}_BIN": sys.executable}),
-                      patch("timesense.cli_adapters._launch", side_effect=RuntimeError("dry run")) as launch):
+                      patch("timesense.models.cli_adapters._launch", side_effect=RuntimeError("dry run")) as launch):
                     self.assertEqual(clients.identity(agent)["effort"], "high")
                     prompt = 'task\n{"event":"user"}\n' + "Ω" * 66000
-                    clients.call(agent, prompt, Path(tmp) / "call", cid=cid)
+                    options = dict(cid=cid, seconds=CAP) if cid else {}
+                    clients.call(agent, prompt, Path(tmp) / "call", **options)
                     launch.assert_called_once()
-                    cmd, env = launch.call_args.args[1:3]
+                    ctx, cmd, env = launch.call_args.args[:3]
+                    self.assertEqual(ctx["timeout"], 3000 if cid else 600)
                     self.assertIn(flags[provider], zip(cmd, cmd[1:]))
                     self.assertNotIn(prompt, cmd)
-                    sent = launch.call_args.args[0]["prompt"]
+                    sent = ctx["prompt"]
+                    if cid:
+                        self.assertEqual(ctx["servers"]["desk"]["args"][:2], ["-m", "timesense.models.desk"])
+                        self.assertEqual(ctx["servers"]["desk"]["env"], {"PYTHONPATH": str(ROOT)})
                     if provider == "antigravity-cli":
                         self.assertIn(("--input-format", "stream-json"), zip(cmd, cmd[1:]))
                         self.assertEqual(sent.count("\n"), 1)
@@ -445,7 +351,9 @@ class ForecastTests(unittest.TestCase):
                         self.assertEqual(sent, prompt)
                     if cid and provider == "codex":
                         self.assertIn(f"mcp_servers.desk.tool_timeout_sec={MCP_TIMEOUT_SECONDS}", cmd)
+                        self.assertIn(f"mcp_servers.desk.env.PYTHONPATH={json.dumps(str(ROOT))}", cmd)
                     if cid and provider == "claude-code":
+                        self.assertEqual(env["CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT"], "0")
                         self.assertEqual(env["MCP_TOOL_TIMEOUT"], str(MCP_TIMEOUT_SECONDS * 1000))
 
     def test_deepseek_forecast_and_build(self):
@@ -467,6 +375,7 @@ class ForecastTests(unittest.TestCase):
             stream = []
             if build:
                 self.assertEqual(config["mcp"]["desk"]["timeout"], MCP_TIMEOUT_SECONDS * 1000)
+                self.assertEqual(config["mcp"]["desk"]["environment"]["PYTHONPATH"], str(ROOT))
                 stream = [dict(type="text", part=dict(text="Working")),
                           dict(type="tool_use", part=dict(tool="desk_shell", state=dict(status="completed"))),
                           dict(type="step_finish", part=dict(reason="tool-calls", tokens=tokens))]
@@ -477,7 +386,7 @@ class ForecastTests(unittest.TestCase):
             return 0, 1, False
 
         with (tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, OPENCODE_BIN=sys.executable),
-              patch("timesense.cli_adapters._launch", launch)):
+              patch("timesense.models.cli_adapters._launch", launch)):
             self.assertEqual(clients.identity("deepseek")["model"], model)
             for name, options in (("forecast", {}), ("build", dict(cid="test", seconds=CAP))):
                 result, answer = clients.call("deepseek", "test", Path(tmp) / name, **options)
@@ -498,7 +407,7 @@ class ForecastTests(unittest.TestCase):
 
         expired = dict(type="error", error=dict(data=dict(message="Your OpenCode Go subscription has ended.")))
         tool = dict(type="tool_use", part=dict(tool="bash", state=dict(status="completed")))
-        with (patch.dict(os.environ, OPENCODE_BIN=sys.executable), patch("timesense.cli_adapters._launch", launch)):
+        with (patch.dict(os.environ, OPENCODE_BIN=sys.executable), patch("timesense.models.cli_adapters._launch", launch)):
             for event, log, status in [(expired, "", "quota"), (None, "usage limit reached", "quota"),
                                        (None, "", "timeout"), (tool, "", "infrastructure")]:
                 with self.subTest(status=status), tempfile.TemporaryDirectory() as tmp:
@@ -521,7 +430,7 @@ class ForecastTests(unittest.TestCase):
                 self.assertIsNone(_agy_read_scope(spec, raw, other))
 
     def test_linux_antigravity_shares_only_the_native_sign_in(self):
-        from timesense.cli_adapters import _agy_session_env
+        from timesense.models.cli_adapters import _agy_session_env
 
         with (tempfile.TemporaryDirectory() as tmp, patch.object(sys, "platform", "linux"),
               patch.dict(os.environ, HOME=tmp, SSH_CONNECTION="host address", SSH_CLIENT="")):
@@ -572,6 +481,10 @@ class ForecastTests(unittest.TestCase):
                 plugin = json.loads((ws / ".agents/plugins/timesense/mcp_config.json").read_text())
                 self.assertEqual(plugin["mcpServers"]["desk"]["env"]["HOME"], tmp)
                 self.assertEqual(plugin["mcpServers"]["desk"]["timeoutSeconds"], MCP_TIMEOUT_SECONDS)
+                hooks = json.loads((ws / ".agents/hooks.json").read_text())
+                hook_cmd = hooks["timesense"]["SessionStart"][0]["command"]
+                self.assertIn(f"PYTHONPATH={ROOT}", hook_cmd)
+                self.assertIn("-m timesense.models.cli_adapters agy-hook", hook_cmd)
                 cid = "a" * 36
                 logs = home / ".gemini/antigravity-cli/brain" / cid / ".system_generated/logs"
                 logs.mkdir(parents=True)
@@ -586,7 +499,7 @@ class ForecastTests(unittest.TestCase):
                 (raw / "agy-gate.jsonl").write_text('{"event":"SessionStart"}')
                 return 0, 1, False
 
-            with patch("timesense.cli_adapters._launch", launch):
+            with patch("timesense.models.cli_adapters._launch", launch):
                 result = run_antigravity(dict(cwd=root, raw_dir=raw, model="requested", prompt="",
                                               servers={"desk": {}}, tools={"desk": ["shell"]}, task_note=""))
             self.assertEqual(result["usage"], dict(input_tokens=340, cached_input_tokens=300, output_tokens=19))
@@ -595,7 +508,8 @@ class ForecastTests(unittest.TestCase):
 
     def test_antigravity_timeout_gate_and_quota(self):
         import io
-        from timesense import cli_adapters, forecast
+        from timesense import forecast
+        from timesense.models import cli_adapters
 
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, AGY_BIN=sys.executable):
             root = Path(tmp)
@@ -613,7 +527,7 @@ class ForecastTests(unittest.TestCase):
                     if gate:
                         (raw / "agy-gate.jsonl").write_text('{"event":"SessionStart"}\n')
                     return -9, 3000.0, True
-                with self.subTest(label=label), patch("timesense.cli_adapters._launch", launch):
+                with self.subTest(label=label), patch("timesense.models.cli_adapters._launch", launch):
                     res = cli_adapters.run_antigravity(dict(cwd=root / f"w_{label}", raw_dir=raw, model="m",
                                                             effort="high", prompt="", servers={}, tools={}, task_note=""))
                 self.assertEqual(res["status"], expected)
@@ -636,8 +550,37 @@ class ForecastTests(unittest.TestCase):
                 with self.assertRaisesRegex(forecast.Unavailable, "tool"):
                     forecast.ask("neon", root / "blind_time", "p", ("minutes",))
 
+    def test_claude_desk_retry_requires_proof_the_typo_did_not_run(self):
+        from timesense.models import cli_adapters
+
+        def replay(*, name="mcp__desk:shell", meta_id="bad", error=True, ended="target_unavailable",
+                   retry_id="ok", tools=True):
+            def call(key, tool):
+                part = dict(type="tool_use", id=key, name=tool)
+                return dict(type="assistant", message=dict(content=[part]))
+
+            failed = dict(type="tool_result", tool_use_id="bad", is_error=error)
+            events = [call("bad", name),
+                      dict(type="user", message=dict(content=[failed]),
+                           tool_result_meta=[dict(id=meta_id, call_ended=ended)]),
+                      call(retry_id, "mcp__desk__shell"),
+                      dict(type="result", subtype="success")]
+            with (tempfile.TemporaryDirectory() as tmp,
+                  patch.object(cli_adapters, "resolve_binary", return_value="claude"),
+                  patch.object(cli_adapters, "_launch", return_value=(0, 10, False)),
+                  patch.object(cli_adapters, "_iter_jsonl", return_value=events)):
+                return cli_adapters.run_claude(dict(cwd=tmp, raw_dir=tmp, model="m", effort="high",
+                                                   tools={"desk": ["shell"]} if tools else {}, servers={}))
+
+        result = replay()
+        self.assertEqual((result["status"], result["tool_calls"]), ("completed", 1))
+        for change in (dict(meta_id="other"), dict(error=False), dict(ended="failed"),
+                       dict(name="WebSearch"), dict(retry_id="bad"), dict(tools=False)):
+            with self.subTest(**change):
+                self.assertEqual(replay(**change)["status"], "infrastructure")
+
     def test_claude_surfaces_secondary_model_symmetrically(self):
-        from timesense import cli_adapters
+        from timesense.models import cli_adapters
 
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, CLAUDE_BIN=sys.executable):
             root = Path(tmp)
@@ -655,7 +598,7 @@ class ForecastTests(unittest.TestCase):
                 events.write_text("\n".join(map(json.dumps, evs)) + "\n")
                 stderr.write_text("")
                 return 0, 1.0, False
-            with patch("timesense.cli_adapters._launch", launch):
+            with patch("timesense.models.cli_adapters._launch", launch):
                 blind = cli_adapters.run_claude(dict(cwd=root / "c1", raw_dir=root / "c1r", model="claude-opus-5-5",
                                                      effort="high", prompt="", servers={}, tools={}, task_note=""))
                 with_mcp = cli_adapters.run_claude(dict(cwd=root / "c2", raw_dir=root / "c2r", model="claude-opus-5-5",
@@ -668,7 +611,7 @@ class ForecastTests(unittest.TestCase):
             self.assertEqual(with_mcp["observed_model"], "claude-haiku-4-5")
 
     def test_opencode_timeout_truncation_and_quota(self):
-        from timesense import cli_adapters
+        from timesense.models import cli_adapters
 
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, OPENCODE_BIN=sys.executable):
             root = Path(tmp)
@@ -682,7 +625,7 @@ class ForecastTests(unittest.TestCase):
                                       '{"type":"text","part":{"text":"cut-mid-line')
                     stderr.write_text(err_text)
                     return -9, 3000.0, True
-                with self.subTest(label=label), patch("timesense.cli_adapters._launch", launch):
+                with self.subTest(label=label), patch("timesense.models.cli_adapters._launch", launch):
                     res = cli_adapters.run_opencode(dict(cwd=cwd, raw_dir=root / f"r_{label}",
                                                          model="opencode-go/deepseek-v4.1-flash", effort="high",
                                                          prompt="", servers={"desk": {"command": "x", "args": []}},
@@ -692,7 +635,7 @@ class ForecastTests(unittest.TestCase):
     def test_desk_logs_final_100ms_and_never_forces_orbstack(self):
         import runpy
         from mcp.server.mcpserver import MCPServer
-        from timesense import desk
+        from timesense.models import desk
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -712,8 +655,9 @@ class ForecastTests(unittest.TestCase):
             env = {k: v for k, v in os.environ.items() if k not in ("DOCKER_HOST", "DOCKER_CONTEXT")}
             env["HOME"] = str(root)
             with (patch.dict(os.environ, env, clear=True),
-                  patch.object(sys, "path", [str(Path(desk.__file__).parent), *sys.path]),
+                  patch.dict(sys.modules),
                   patch.object(sys, "argv", [desk.__file__, "cid", str(root), "docker"]),
                   patch.object(MCPServer, "run", lambda self: seen.setdefault("host", os.environ.get("DOCKER_HOST")))):
-                runpy.run_path(desk.__file__, run_name="__main__")
+                sys.modules.pop("timesense.models.desk", None)
+                runpy.run_module("timesense.models.desk", run_name="__main__")
             self.assertIsNone(seen["host"])

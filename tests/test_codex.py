@@ -6,8 +6,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from timesense.cli_adapters import run_codex
-from timesense.clients import MODELS
+from timesense.models.cli_adapters import run_codex
+from timesense.models.clients import MODELS
 
 
 EXEC = dict(type="tool_call", id="exec-1", tool="exec")
@@ -50,9 +50,9 @@ class CodexTests(unittest.TestCase):
             return (-9, 3000.01, True) if timed_out else (0 if rc is None else rc, 1, False)
 
         with (tempfile.TemporaryDirectory() as tmp,
-              patch("timesense.cli_adapters.resolve_binary", return_value="codex"),
-              patch("timesense.cli_adapters.subprocess.check_output", return_value="codex-cli test"),
-              patch("timesense.cli_adapters._launch", launch)):
+              patch("timesense.models.cli_adapters.resolve_binary", return_value="codex"),
+              patch("timesense.models.cli_adapters.subprocess.check_output", return_value="codex-cli test"),
+              patch("timesense.models.cli_adapters._launch", launch)):
             root = Path(tmp)
             if rows is not None:
                 (root / "events.jsonl").write_text("\n".join(

@@ -5,11 +5,11 @@ from copy import deepcopy
 from pathlib import Path
 from unittest.mock import patch
 
-from timesense.cases import dump
-from timesense.delay import DELAY, analyze
-from timesense.queue_gate import notice, wait_for_slot
-from timesense.receipts import runner_receipt
-from timesense.tables import queue
+from timesense.benchmarks.cases import dump
+from timesense.experiments.delay import DELAY, analyze
+from timesense.models.queue_gate import notice, wait_for_slot
+from timesense.reporting.receipts import runner_receipt
+from timesense.reporting.tables import queue
 from timesense.runner import read
 
 
@@ -35,7 +35,7 @@ class QueueTests(unittest.TestCase):
             self.assertEqual(wait_for_slot(Path(tmp) / "build", "1", 0), "")
 
     def test_parallel_calls_wait_only_once(self):
-        with tempfile.TemporaryDirectory() as tmp, patch("timesense.queue_gate.time.sleep") as sleep:
+        with tempfile.TemporaryDirectory() as tmp, patch("timesense.models.queue_gate.time.sleep") as sleep:
             folder = Path(tmp) / "build"
             folder.mkdir()
             dump(folder.parent / "runner.json", dict(wait_seconds=75))

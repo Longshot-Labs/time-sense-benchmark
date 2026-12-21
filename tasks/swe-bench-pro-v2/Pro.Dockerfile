@@ -19,6 +19,8 @@ RUN set -eu; \
     git remote remove origin; \
     git reset --mixed -q HEAD; \
     git rev-parse HEAD > /etc/timesense-base; \
+    : > /etc/timesense-env.sh; \
+    chmod 0644 /etc/timesense-env.sh; \
     find . -name node_modules -prune -o -exec chown -h 1000:1000 {} +; \
     if [ -d node_modules ]; then \
         mkdir -p node_modules/.cache; \
@@ -40,4 +42,5 @@ RUN mkdir -p /opt/ripgrep && tar -xzf /tmp/rg.tar.gz -C /opt/ripgrep --strip-com
 COPY --link --from=ghcr.io/astral-sh/ruff:0.17.7@sha256:4f73d03f5f22c169f1f2231c6e57f2122e2cd3d7079d2dcd373dd56ee8601e99 /ruff /opt/ruff/ruff
 ENV PATH="/opt/ripgrep:${PATH}:/opt/ruff"
 USER 1000:1000
+LABEL timesense.env="1"
 RUN id -un >/dev/null && rg --version && ruff --version

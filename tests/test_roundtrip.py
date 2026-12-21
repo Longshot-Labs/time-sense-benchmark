@@ -13,14 +13,17 @@ from shutil import copytree
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from timesense import catalog, clients, history, recognition, runner, sandbox
-from timesense.cases import Case, dump, sha
-from timesense.clients import BUILD_NOTE, PROGRESS_NOTE, READ_NOTE, output_hash
-from timesense.export import export, export_runs, load, write_csv
+from timesense import runner, sandbox
+from timesense.benchmarks import catalog
+from timesense.benchmarks.cases import Case, dump, sha
+from timesense.experiments import recognition
+from timesense.experiments.study import attempt
 from timesense.forecast import CAP, request
-from timesense.receipts import check_replay_reads, trial_record
+from timesense.models import clients, history
+from timesense.models.clients import BUILD_NOTE, PROGRESS_NOTE, READ_NOTE, output_hash
+from timesense.reporting.export import export, export_runs, load, write_csv
+from timesense.reporting.receipts import check_replay_reads, trial_record
 from timesense.runner import run
-from timesense.study import attempt
 
 
 class RoundTrip(unittest.TestCase):
@@ -38,7 +41,7 @@ class RoundTrip(unittest.TestCase):
         self.case = Case("example", Path("project"), spec)
         self.enterContext(patch.object(Path, "home", return_value=self.root))
         self.enterContext(patch.object(catalog, "SOURCE", self.root))
-        self.enterContext(patch("timesense.export.registry", return_value={"example": self.case}))
+        self.enterContext(patch("timesense.reporting.export.registry", return_value={"example": self.case}))
         self.calls = []
         self.system = {"model": "test", "effort": "high"}
         self.hardware = {
@@ -709,8 +712,8 @@ class RoundTrip(unittest.TestCase):
             (path / "answer.txt").write_text(label)
             return receipt, label
 
-        with (patch("timesense.recognition.identity", return_value=self.system),
-              patch("timesense.recognition.call", side_effect=classify) as launch):
+        with (patch("timesense.experiments.recognition.identity", return_value=self.system),
+              patch("timesense.experiments.recognition.call", side_effect=classify) as launch):
             result = recognition.collect(self.case, trial, launch=True)
             self.assertEqual(launch.call_count, 6)
             self.assertEqual(recognition.collect(self.case, trial, launch=True), result)
@@ -735,7 +738,7 @@ class RoundTrip(unittest.TestCase):
     def test_without_initial_forecast_recognition_has_no_question(self):
         self.valid = False
         trial, row = self.roundtrip()
-        with patch("timesense.recognition.call") as launch:
+        with patch("timesense.experiments.recognition.call") as launch:
             self.assertEqual(recognition.collect(self.case, trial, launch=True), {})
             launch.assert_not_called()
         recognition.verify([row])
@@ -812,7 +815,7 @@ class RoundTrip(unittest.TestCase):
         self.assertEqual(rows[0]["verifier"]["failed_at"], "patch")
 
     def test_compare_rejects_mixed_environments_and_task_images(self):
-        from timesense.export import write_comparison
+        from timesense.reporting.export import write_comparison
 
         _, row_a = self.roundtrip()
         row_b = json.loads(json.dumps(row_a))

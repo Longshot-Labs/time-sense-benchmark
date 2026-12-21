@@ -6,7 +6,7 @@ The catalog covers 11 repositories and all 51 HARD-51 cases. The [exclusion list
 
 ## Select a ticket
 
-[Prepare and check a ticket](../../docs/RUNNING.md#prepare-and-check-a-ticket) before using a model. Use `uv run --locked python -m timesense list --hard` to show only rows marked `hard=1`. To regenerate the catalog from the verified checkout in `jobs/swe-pro-src`, run `uv run --locked python -m timesense.catalog`.
+[Prepare and check a ticket](../../docs/RUNNING.md#prepare-and-check-a-ticket) before using a model. Use `uv run --locked python -m timesense list --hard` to show only rows marked `hard=1`. To regenerate the catalog from the verified checkout in `jobs/swe-pro-src`, run `uv run --locked python -m timesense.benchmarks.catalog`.
 
 Prepare builds one task image from its upstream Dockerfile. Every image uses ripgrep 16.0.0 for `rg`. If the task has no `ruff` on its `PATH`, the shell falls back to Ruff 0.17.7. Rerun `prepare` to update an existing image.
 

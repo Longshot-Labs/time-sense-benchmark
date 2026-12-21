@@ -5,14 +5,14 @@ from collections import Counter
 from decimal import Decimal
 from itertools import count
 
-from . import sandbox
-from .baselines import log_ratio, point
-from .cases import sha
-from .clients import READ_NOTE, call, identity
-from .forecast import Unavailable, context, trial_checkpoints
-from .receipts import call_info, require
-from .runner import (checkpoint_evidence, checkpoint_folders, events, read,
-                     read_checkpoint, replay_arms, sealed_question)
+from timesense import sandbox
+from timesense.benchmarks.cases import sha
+from timesense.experiments.baselines import log_ratio, point
+from timesense.forecast import Unavailable, context, trial_checkpoints
+from timesense.models.clients import READ_NOTE, call, identity
+from timesense.reporting.receipts import call_info, require
+from timesense.runner import (checkpoint_evidence, checkpoint_folders, events, read,
+                              read_checkpoint, replay_arms, sealed_question)
 
 LABELS = {"LONG": "too_long", "WITHIN": "within", "SHORT": "too_short"}
 

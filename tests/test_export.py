@@ -5,8 +5,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from timesense.cases import sha
-from timesense.export import activity, lines, load_patch, store, validate_row
+from timesense.benchmarks.cases import sha
+from timesense.reporting.export import activity, lines, load_patch, store, validate_row
 
 
 def attempt(seconds=50, *, checkpoints=None):

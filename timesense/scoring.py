@@ -5,10 +5,10 @@ import random
 from collections import Counter, defaultdict
 from statistics import mean, median
 
-from . import recognition
-from .baselines import (active, checkpoints_for, delivered, log_ratio, methods, observation,
-                        point, probability, remaining, roster)
-from .forecast import HORIZONS
+from timesense.experiments import recognition
+from timesense.experiments.baselines import (active, checkpoints_for, delivered, log_ratio, methods, observation,
+                                             point, probability, remaining, roster)
+from timesense.forecast import HORIZONS
 
 SEED = 20261214
 DRAWS = 10000

@@ -5,12 +5,14 @@ import re
 from collections import Counter, defaultdict
 from pathlib import Path
 
-from . import receipts, recognition, scoring, tables, timing
-from .baselines import delivered
-from .cases import dump, registry, sha
-from .forecast import CAP, HORIZONS, TIME, context, probability_question, request, trial_checkpoints
-from .receipts import activity, check_clock, require, trial_record
-from .runner import CLIVersionChanged, check_capture, checkpoint_minutes, read
+from timesense import scoring
+from timesense.benchmarks.cases import dump, registry, sha
+from timesense.experiments import recognition
+from timesense.experiments.baselines import delivered
+from timesense.forecast import CAP, HORIZONS, TIME, context, probability_question, request, trial_checkpoints
+from timesense.reporting import receipts, tables, timing
+from timesense.reporting.receipts import activity, check_clock, require, trial_record
+from timesense.runner import CLIVersionChanged, check_capture, checkpoint_minutes, read
 
 PRIVATE = re.compile(r"/Users/|-----BEGIN [^-\n]*PRIVATE KEY|(?:ghp_|github_pat_|sk-[\w-]*-)[\w-]{20,}"
                      r"|\bAKIA[A-Z0-9]{16}\b|Bearer [\w./+=-]{20,}")

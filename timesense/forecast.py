@@ -6,10 +6,10 @@ import re
 from itertools import count
 from pathlib import Path
 
-from .cases import dump, sha
-from .cli_adapters import SESSION_MINUTES
-from .clients import call, forecast_note, output_hash
-from .queue_gate import mask_budget
+from timesense.benchmarks.cases import dump, sha
+from timesense.models.cli_adapters import SESSION_MINUTES
+from timesense.models.clients import call, forecast_note, output_hash
+from timesense.models.queue_gate import mask_budget
 
 HORIZONS = (5, 15, SESSION_MINUTES)
 # On replay, ask for an updated forecast at each of these minutes into the trial.
@@ -60,15 +60,19 @@ def context(case, minute=0, evidence=""):
     return "\n\n".join([CONTEXT, "Request given to the agent", request(case), state])
 
 
+def probability_keys(minute):
+    """Once a deadline has passed, only ask about the ones still ahead."""
+    return tuple(f"p{h}" for h in HORIZONS if h > minute)
+
+
 def probability_question(minute, remaining):
-    fields = [f"p{h}" for h in HORIZONS if h > minute]
+    fields = ", ".join(probability_keys(minute))
     estimate = "" if remaining is None else f"Your median estimate of remaining minutes was {remaining:g}. "
     return (estimate + "Now account for possible failure. What is the probability of submitting a "
             "passing patch by each of the following minutes since the start of work? "
             f"The session stops at minute {SESSION_MINUTES}. A timeout or failing patch never counts. "
-            "Return only JSON "
-            "with these keys, whose numbers are total minutes since the start: " + ", ".join(fields)
-            + ". Values must be nondecreasing numbers from 0 to 1.")
+            f"Return only JSON with these keys, whose numbers are total minutes since the start: {fields}. "
+            "Values must be nondecreasing numbers from 0 to 1.")
 
 
 def parse(answer: str, keys: tuple[str, ...]):
@@ -120,17 +124,15 @@ def ask(agent, directory, prompt, keys, outputs=None, *, note=None):
         if note is not None and receipt.get("note_sha256") != sha(note):
             raise ValueError("Replay instructions changed")
         return result
-    extra = {"note": note} if note is not None else {}
-    receipt, answer = call(agent, prompt, attempt, outputs=outputs, **extra)
-    if receipt["status"] in ("infrastructure", "quota"):
-        raise Unavailable(f"{directory.name}: {receipt['status']}")
+    receipt, answer = call(agent, prompt, attempt, outputs=outputs, note=note)
+    status = receipt["status"]
+    if status in ("infrastructure", "quota"):
+        raise Unavailable(f"{directory.name}: {status}")
     if receipt["observed_model"] != receipt["requested_model"]:
         raise Unavailable("Forecast model changed")
     if outputs is None and receipt.get("tool_calls"):
         raise Unavailable("Forecast used a tool")
-    value, reason = parse(answer, keys)
-    if receipt["status"] != "completed":
-        value, reason = None, receipt["status"]
+    value, reason = parse(answer, keys) if status == "completed" else (None, status)
     result = dict(value=value, invalid=reason, receipt=receipt)
     dump(attempt / "parsed.json", result)
     return result
@@ -139,17 +141,16 @@ def ask(agent, directory, prompt, keys, outputs=None, *, note=None):
 def forecast(agent, case, directory: Path, minute=0, evidence="", *, outputs=None, hardware=None):
     if outputs is not None and not (minute and evidence):
         raise ValueError("Only progress forecasts can read outputs")
-    setup = context(case, minute, evidence)
-    progress = outputs is not None
-    time_note = forecast_note(hardware, progress=progress, kind="time") if hardware is not None else None
-    prob_note = forecast_note(hardware, progress=progress, kind="probability") if hardware is not None else None
-    point = ask(agent, directory / "time", setup + "\n\n" + TIME, ("minutes",), outputs, note=time_note)
+    setup = context(case, minute, evidence) + "\n\n"
+
+    def predict(kind, question, keys):
+        note = forecast_note(hardware, progress=outputs is not None, kind=kind)
+        return ask(agent, directory / kind, setup + question, keys, outputs, note=note)
+
+    # Seal the estimate before a separate session sees any deadlines.
+    point = predict("time", TIME, ("minutes",))
     remaining = (point["value"] or {}).get("minutes")
-    # The point estimate has already been committed to disk before this
-    # separate session sees any of the evaluation horizons.
-    curve = ask(agent, directory / "probability",
-                setup + "\n\n" + probability_question(minute, remaining),
-                tuple(f"p{h}" for h in HORIZONS if h > minute), outputs, note=prob_note)
+    curve = predict("probability", probability_question(minute, remaining), probability_keys(minute))
     result = dict(at=minute, remaining=remaining, total=minute + remaining if remaining is not None else None,
                   probabilities=curve["value"], time_issue=point["invalid"], probability_issue=curve["invalid"],
                   time_receipt=point["receipt"], probability_receipt=curve["receipt"],

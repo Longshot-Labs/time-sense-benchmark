@@ -4,9 +4,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from timesense.cases import dump, registry
+from timesense.benchmarks.cases import dump, registry
+from timesense.experiments.study import attempt
 from timesense.forecast import Unavailable
-from timesense.study import attempt
 
 
 class AttemptTests(unittest.TestCase):
@@ -24,7 +24,7 @@ class AttemptTests(unittest.TestCase):
                 dump(folder / "fault.json", dict(kind="Unavailable"))
                 raise Unavailable("No quota")
 
-            with patch("timesense.study.run", side_effect=unavailable) as launch:
+            with patch("timesense.experiments.study.run", side_effect=unavailable) as launch:
                 with self.assertRaisesRegex(Unavailable, "quota reached"):
                     attempt(root, self.case, "neon", entry, threading.Semaphore())
                 self.assertEqual(launch.call_count, 1)
@@ -35,7 +35,7 @@ class AttemptTests(unittest.TestCase):
             entry = dict(task=self.case.name, key="abc", split="evaluation", repeat=1)
             folder = root / f"evaluation/{self.case.name}-neon-1-abc-001"
             dump(folder / "submission.json", {})
-            with patch("timesense.study.run", return_value=folder) as launch:
+            with patch("timesense.experiments.study.run", return_value=folder) as launch:
                 attempt(root, self.case, "neon", entry, threading.Semaphore())
                 self.assertEqual(launch.call_count, 1)
                 self.assertFalse(launch.call_args.kwargs.get("defer"))

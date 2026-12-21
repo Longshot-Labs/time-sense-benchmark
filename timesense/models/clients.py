@@ -8,12 +8,13 @@ import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .cases import TOOLS, dump, sha
-from .cli_adapters import ADAPTERS, resolve_binary
-from .hardware import format_hardware
+from timesense.benchmarks.cases import ROOT, dump, sha
+from timesense.hardware import format_hardware
+from timesense.models.cli_adapters import ADAPTERS, resolve_binary
 
 # Above these sizes the CLI can replace the tool reply with a file or preview.
 REPLAY_INLINE_LIMITS = {"antigravity-cli": 10_000, "claude-code": 48_000}
+FORECAST_TIMEOUT_SECONDS = 10 * 60
 EFFORT = "high"
 MODELS = {
     "astra": ("codex", "gpt-6.3-astra", "codex"),
@@ -83,7 +84,8 @@ def final_message(raw: Path, provider: str):
     return ""
 
 
-def call(agent, prompt, directory, *, seconds=180, cid=None, on_start=None, on_stop=None, outputs=None, note=None):
+def call(agent, prompt, directory, *, seconds=FORECAST_TIMEOUT_SECONDS, cid=None,
+         on_start=None, on_stop=None, outputs=None, note=None):
     """The caller owns a new private directory for every invocation."""
     provider, model, _ = MODELS[agent]
     directory = Path(directory).resolve()
@@ -96,13 +98,14 @@ def call(agent, prompt, directory, *, seconds=180, cid=None, on_start=None, on_s
         default_note = BUILD_NOTE
         tools = {"desk": ["shell"]}
         servers = {"desk": {"command": sys.executable,
-                            "args": [str(TOOLS / "desk.py"), cid, str(directory), shutil.which("docker")]}}
+                            "args": ["-m", "timesense.models.desk", cid, str(directory), shutil.which("docker")],
+                            "env": {"PYTHONPATH": str(ROOT)}}}
     elif outputs is not None:
         default_note = PROGRESS_NOTE
         tools = {"history": ["read_output"]}
         dump(raw / "outputs.json", outputs)
-        args = [str(TOOLS / "history.py"), str(directory), str(inline_limit)]
-        servers = {"history": {"command": sys.executable, "args": args}}
+        args = ["-m", "timesense.models.history", str(directory), str(inline_limit)]
+        servers = {"history": {"command": sys.executable, "args": args, "env": {"PYTHONPATH": str(ROOT)}}}
     note = default_note if note is None else note
     (directory / "prompt.txt").write_text(prompt)
     started = now()

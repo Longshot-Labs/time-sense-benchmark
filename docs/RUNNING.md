@@ -4,6 +4,8 @@ Time Sense uses SWE-bench Pro V2 for every live attempt. Install [uv](https://do
 
 ## Prepare and check a ticket
 
+From a source checkout, Time Sense stores downloads and run records in the checkout’s `jobs/` directory. With a wheel installation, it uses `jobs/` under the current directory. Run each step from the same directory.
+
 ```sh
 uv sync --locked
 source .venv/bin/activate
@@ -14,13 +16,17 @@ python -m timesense prepare openlibrary-00bec1e7
 python -m timesense check openlibrary-00bec1e7
 ```
 
-The catalog is local. Fetch verifies the pinned upstream release. The control check requires the empty submission to fail a behavioral test and the reference patch to pass. It makes no model calls. The [benchmark guide](../tasks/swe-bench-pro-v2/) explains dependency preparation, coverage limits and differences from Scale’s published protocol.
+The host downloads the pinned tasks, prepares images and connects to model providers. The solver’s workspace and the separate verifier each run with Docker networking disabled. [Repository-specific setup](../tasks/swe-bench-pro-v2/overlays/) runs when building the image.
+
+`check` makes no model calls. It requires the empty submission to fail a behavioral test and the reference patch to pass. See the [benchmark guide](../tasks/swe-bench-pro-v2/) for dependencies and coverage limits.
 
 ## Run and export
 
 On a shared account, Time Sense uses `~/.timesense-worker.lock` to run one preparation, forecast, build, grade or replay at a time across checkouts. The build clock excludes lock waits.
 
 The worker receives the ticket without the initial forecast. The clock starts at CLI launch and stops at CLI exit. Checkpoints at minutes 1, 2 and 5 and the 50-minute limit include CLI startup and local builds or tests. Workspace preparation, offline forecasts and external grading are excluded.
+
+Each forecast call has a separate 10-minute limit across all models. A silent shell command can use the rest of the 50-minute build window. The runner disables Claude Code’s additional 30-minute idle timeout for its own sessions.
 
 Choose a signed-in CLI below. A run uses your subscription for the initial forecasts, a fresh build and any replay forecasts. The runner never tops up an account.
 
@@ -73,7 +79,9 @@ Two columns help explain a miss after the run. Neither enters a forecast.
 
 Run `python -m timesense export --compare` on a completed set of ordinary runs. It reads the saved forecasts without calling a model. Use the same `--jobs` and `--repeats` each time you refresh the comparison.
 
-For a multi-machine run, assign each machine a stable number. Pass `--worker-id 1` to every run on the first machine, `--worker-id 2` on the second, and so on. Use the same number when resuming. It is part of the trial key and stays out of the prompts. Each machine runs one session at a time.
+**Prepare each ticket once.** All models and repeats for a ticket must use the same Docker image ID. Independent builds can differ even with the same base image. The simplest schedule assigns whole tickets to workers. To split a ticket across machines, transfer the prepared image with `docker image save` and `docker image load`. Run `timesense check TASK` on each worker and compare the returned `image` IDs before starting any model calls.
+
+Use the same hardware and evaluator revision across machines. Give each machine a stable `--worker-id` (1, 2, …), including on resume. The ID is part of the trial key and stays out of the prompts. Each machine runs one session at a time.
 
 For four workers and three repeats, combine the run directories and use `python -m timesense export --compare --workers 4 --repeats 1 2 3`. The comparison rejects overlapping calls on one machine, mixed use of worker IDs and more machines than declared. Without IDs, overlapping calls for the same model are rejected. The `schedule` field in `comparison.json` records the worker limit (default 1) and peak simultaneous builds.
 

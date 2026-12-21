@@ -6,16 +6,16 @@ from datetime import datetime
 from pathlib import Path
 from sys import float_info
 
-from . import sandbox
-from .cases import dump, sha
-from .cli_adapters import TOKEN_FIELDS
-from .clients import BUILD_NOTE, REPLAY_INLINE_LIMITS, event_bytes, forecast_note, output_hash
-from .forecast import (CAP, HORIZONS, TIME, clip, context, forecast_attempt, parse,
-                       probability_question, trial_checkpoints)
-from .grade import required
-from .queue_gate import notice
-from .runner import (checkpoint_evidence, checkpoint_folders, cli_version_matches, events, read,
-                     read_checkpoint, sealed_question, submission_clock, trial_key)
+from timesense import sandbox
+from timesense.benchmarks.cases import dump, sha
+from timesense.benchmarks.grade import required
+from timesense.forecast import (CAP, TIME, clip, context, forecast_attempt, parse,
+                                probability_keys, probability_question, trial_checkpoints)
+from timesense.models.cli_adapters import TOKEN_FIELDS
+from timesense.models.clients import BUILD_NOTE, REPLAY_INLINE_LIMITS, event_bytes, forecast_note, output_hash
+from timesense.models.queue_gate import notice
+from timesense.runner import (checkpoint_evidence, checkpoint_folders, cli_version_matches, events, read,
+                              read_checkpoint, sealed_question, submission_clock, trial_key)
 
 ANSI = re.compile(r"\033\[[0-9;]*[A-Za-z]")
 COUNTS = re.compile(
@@ -174,7 +174,7 @@ def check_clock(build, status, seconds, cap):
 
 def check_replay_reads(attempt, outputs, receipt):
     """Check the replies the history tool logged against the frozen, masked checkpoint."""
-    from .history import lookup
+    from timesense.models.history import lookup
 
     data = event_bytes(attempt)
     require(sha(data) == receipt.get("reads_sha256"), "Changed replay read log")
@@ -242,7 +242,7 @@ def check_forecast(forecast, minute, build):
         require(type(left) in (int, float) and 0 < left <= float_info.max, "Invalid remaining time")
         require(type(total) in (int, float) and total == minute + left, "Invalid total")
     if curve is not None:
-        fields = [f"p{h}" for h in HORIZONS if h > minute]
+        fields = probability_keys(minute)
         require(isinstance(curve, dict) and curve.keys() == set(fields), "Invalid horizons")
         values = [curve[k] for k in fields]
         require(all(type(p) in (int, float) and 0 <= p <= 1 for p in values)
@@ -262,7 +262,7 @@ def estimate(case, meta, build, folder, minute=0, evidence="", *, outputs=None):
     confirm_answer(folder, "time", question + TIME, ("minutes",),
                    {"minutes": left} if left is not None else None, recorded, outputs=outputs, hardware=hardware)
     confirm_answer(folder, "probability", question + probability_question(minute, left),
-                   tuple(f"p{h}" for h in HORIZONS if h > minute), recorded["probabilities"], recorded,
+                   probability_keys(minute), recorded["probabilities"], recorded,
                    outputs=outputs, hardware=hardware)
     return clean
 

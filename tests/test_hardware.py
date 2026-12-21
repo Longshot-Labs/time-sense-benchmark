@@ -6,9 +6,10 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from timesense import forecast, hardware, receipts, runner
-from timesense.cases import Case, dump, sha
-from timesense.clients import BUILD_NOTE, PROGRESS_NOTE, READ_NOTE, forecast_note
+from timesense import forecast, hardware, runner
+from timesense.benchmarks.cases import Case, dump, sha
+from timesense.models.clients import BUILD_NOTE, PROGRESS_NOTE, READ_NOTE, forecast_note
+from timesense.reporting import receipts
 
 COLIMA = json.dumps(dict(Name="colima", OperatingSystem="Ubuntu 24.04.4 LTS", Architecture="aarch64",
                          NCPU=6, MemTotal=16 * 1024**3))

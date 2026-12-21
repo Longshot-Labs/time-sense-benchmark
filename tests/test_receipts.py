@@ -4,8 +4,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from timesense.cases import dump, sha
-from timesense.receipts import proof_path, recheck
+from timesense.benchmarks.cases import dump, sha
+from timesense.reporting.receipts import proof_path, recheck
 from timesense.runner import grade, read, read_checkpoint
 
 
@@ -70,7 +70,7 @@ class ReceiptTests(unittest.TestCase):
                 grade(self.case, meta, self.folder)
 
     def test_model_evidence_and_cli_versions_are_separate(self):
-        from timesense.receipts import call_info
+        from timesense.reporting.receipts import call_info
 
         meta = {"system": {"model": "test-model", "version": "3.2 (Claude Code)"}}
         raw = dict(status="completed", requested_model="test-model", observed_model="test-model", cli_version="3.2",

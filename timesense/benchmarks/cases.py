@@ -10,9 +10,15 @@ from functools import cached_property
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-TOOLS = ROOT / "timesense/models"
 CPU = 2
 MEMORY = 4608
+OVERLAYS = {
+    "NodeBB/NodeBB": "nodebb.Dockerfile",
+    "ansible/ansible": "ansible.Dockerfile",
+    "internetarchive/openlibrary": "openlibrary.Dockerfile",
+    "qutebrowser/qutebrowser": "qutebrowser-xcb.Dockerfile",
+    "tutao/tutanota": "tutanota-native.Dockerfile",
+}
 
 
 def sha(data: str | bytes) -> str:
@@ -37,7 +43,7 @@ class Case:
 
     @cached_property
     def files(self):
-        from . import catalog
+        from timesense.benchmarks import catalog
 
         path = catalog.SOURCE / "v2/tasks" / self.spec["instance_id"]
         if not path.is_dir():
@@ -57,7 +63,7 @@ class Case:
         return f"timesense/pro-v2:{self.name}"
 
     def build(self, *, prefetch_go=False):
-        from . import catalog
+        from timesense.benchmarks import catalog
 
         recipe = self.files["environment/Dockerfile"] + b"\n"
         if prefetch_go:
@@ -90,28 +96,11 @@ class Case:
                 b'test -d "$modcache" && test -r "$modcache" && test -w "$modcache/cache/download"\n'
                 + f'LABEL timesense.prefetch_go_modules_sha256="{mods_sha}"\n'.encode()
             )
-        if self.spec.get("repo") == "NodeBB/NodeBB":
-            # Drop pre-baked Redis 6/7 persistence files and exclude runtime ones from capture.
-            recipe += (
-                b"\nRUN git -C /work/repo clean -fd -- appendonly.aof dump.rdb "
-                b"'appendonlydir/appendonly.aof.*' 'appendonlydir/temp-*.aof' && "
-                b"mkdir -p /work/repo/.git/info && "
-                b"printf '/appendonly.aof\\n/dump.rdb\\n/appendonlydir/appendonly.aof.*\\n"
-                b"/appendonlydir/temp-*.aof\\n' >> /work/repo/.git/info/exclude\n"
-            )
-        if self.spec.get("repo") == "internetarchive/openlibrary":
-            # Some upstream images leave an untracked auth.yaml; exclude it from capture without removing it.
-            recipe += (
-                b"\nRUN mkdir -p /work/repo/.git/info && "
-                b"printf '/auth.yaml\\n' >> /work/repo/.git/info/exclude\n"
-            )
+        if overlay := OVERLAYS.get(self.spec.get("repo")):
+            recipe += b"\n" + (catalog.SUITE / "overlays" / overlay).read_bytes()
         if self.name == "flipt-72d06db1":
             # The upstream test concatenates os.TempDir() and a filename without a separator.
             recipe += b"\nENV TMPDIR=/tmp/\n"
-        if self.spec.get("repo") == "qutebrowser/qutebrowser":
-            recipe += b"\n" + (catalog.SUITE / "qutebrowser-xcb.Dockerfile").read_bytes()
-        if self.spec.get("repo") == "tutao/tutanota":
-            recipe += b"\n" + (catalog.SUITE / "tutanota-native.Dockerfile").read_bytes()
         # Timestamped build attestations would change the trial key on a cache hit.
         subprocess.run(["docker", "build", "--platform=linux/amd64", "--provenance=false",
                         "--network=default" if prefetch_go else "--network=none",
@@ -140,6 +129,6 @@ def go_modules(patch):
 
 
 def registry():
-    from .catalog import catalog
+    from timesense.benchmarks.catalog import catalog
 
     return {r["task"]: Case(r["task"], Path(r["repo"]), r) for r in catalog()}

@@ -8,7 +8,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from .cases import CPU, MEMORY
+from timesense.benchmarks.cases import CPU, MEMORY
 
 PROBE_TIMEOUT = 5
 ROSETTA = "Apple Rosetta 2 (RosettaLinux) x86-64 binary translation"

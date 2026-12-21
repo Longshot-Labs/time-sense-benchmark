@@ -1,9 +1,9 @@
 from copy import deepcopy
 import unittest
 
-from timesense import sensitivity, tables
-
-from timesense.baselines import calibrate, delivered, fit, point
+from timesense.experiments import sensitivity
+from timesense.experiments.baselines import calibrate, delivered, fit, point
+from timesense.reporting import tables
 from timesense.scoring import (Clusters, brier, checkpoint, delivery, summarize,
                                time_error, time_metrics, times)
 

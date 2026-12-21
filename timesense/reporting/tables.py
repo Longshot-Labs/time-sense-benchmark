@@ -2,11 +2,11 @@
 
 import csv
 
-from .baselines import active, log_ratio, methods, point
-from .cases import sha
-from .forecast import HORIZONS
-from .recognition import classify
-from .scoring import remaining_error
+from timesense.benchmarks.cases import sha
+from timesense.experiments.baselines import active, log_ratio, methods, point
+from timesense.experiments.recognition import classify
+from timesense.forecast import HORIZONS
+from timesense.scoring import remaining_error
 
 
 def models(summary):

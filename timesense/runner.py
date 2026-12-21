@@ -7,13 +7,13 @@ import time
 from itertools import product
 from pathlib import Path
 
-from . import sandbox
-from .cases import TOOLS, dump, sha
-from .cli_adapters import MCP_TIMEOUT_SECONDS
-from .clients import BUILD_NOTE, PROGRESS_NOTE, READ_NOTE, call, event_bytes, identity, now
-from .forecast import (CAP, CHECKPOINTS, SNAPSHOT_LEADS, Unavailable,
-                       forecast, prefix, request, trial_checkpoints)
-from .hardware import detect_hardware
+from timesense import sandbox
+from timesense.benchmarks.cases import dump, sha
+from timesense.forecast import (CAP, CHECKPOINTS, SNAPSHOT_LEADS, Unavailable,
+                                forecast, prefix, request, trial_checkpoints)
+from timesense.hardware import detect_hardware
+from timesense.models.cli_adapters import MCP_TIMEOUT_SECONDS
+from timesense.models.clients import BUILD_NOTE, PROGRESS_NOTE, READ_NOTE, call, event_bytes, identity, now
 
 
 class CLIVersionChanged(ValueError):
@@ -86,6 +86,7 @@ def trial_key(meta):
 
 
 def fingerprint(case, agent, repeat, queue_seconds=None, *, worker_id=None):
+    models = Path(__file__).with_name("models")
     config = dict(task=case.name, project=case.project.name, agent=agent, repeat=repeat,
                   system=identity(agent), image=sandbox.image_id(case), grader=case.grader_digest,
                   harbor_version=sandbox.harbor.__version__,
@@ -93,11 +94,11 @@ def fingerprint(case, agent, repeat, queue_seconds=None, *, worker_id=None):
                   mcp_timeout_seconds=MCP_TIMEOUT_SECONDS, request_sha256=sha(request(case)),
                   forecast_protocol=sha(Path(__file__).with_name("forecast.py").read_bytes()),
                   hardware_sha256=sha(Path(__file__).with_name("hardware.py").read_bytes()),
-                  desk_sha256=sha((TOOLS / "desk.py").read_bytes()),
-                  queue_gate_sha256=sha((TOOLS / "queue_gate.py").read_bytes()),
-                  adapter_sha256=sha((TOOLS / "cli_adapters.py").read_bytes()),
-                  clients_sha256=sha((TOOLS / "clients.py").read_bytes()),
-                  history_sha256=sha((TOOLS / "history.py").read_bytes()),
+                  desk_sha256=sha((models / "desk.py").read_bytes()),
+                  queue_gate_sha256=sha((models / "queue_gate.py").read_bytes()),
+                  adapter_sha256=sha((models / "cli_adapters.py").read_bytes()),
+                  clients_sha256=sha((models / "clients.py").read_bytes()),
+                  history_sha256=sha((models / "history.py").read_bytes()),
                   notes_sha256=sha(BUILD_NOTE + READ_NOTE + PROGRESS_NOTE))
     if worker_id is not None:
         if type(worker_id) is not int or worker_id < 1:

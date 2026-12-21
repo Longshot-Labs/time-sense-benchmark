@@ -1,7 +1,7 @@
 """Descriptive checks after the experiment. These numbers never select a method."""
 
-from .baselines import fit, roster
-from .scoring import time_error, time_metrics
+from timesense.experiments.baselines import fit, roster
+from timesense.scoring import time_error, time_metrics
 
 
 def calibration(development, evaluation):

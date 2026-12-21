@@ -1,7 +1,7 @@
 import unittest
 from types import SimpleNamespace
 
-from timesense.recognition import classify, measure, parse, prompt
+from timesense.experiments.recognition import classify, measure, parse, prompt
 
 
 class RecognitionTests(unittest.TestCase):

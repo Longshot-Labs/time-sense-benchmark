@@ -1886,16 +1886,18 @@ wheels = [
 [[package]]
 name = "time-sense"
 version = "0.1.0"
-source = { virtual = "." }
+source = { editable = "." }
 dependencies = [
     { name = "harbor" },
     { name = "mcp" },
+    { name = "toml" },
 ]
 
 [package.metadata]
 requires-dist = [
     { name = "harbor", specifier = "==0.26.0" },
     { name = "mcp", specifier = "==2.3.0" },
+    { name = "toml", specifier = "==0.10.2" },
 ]
 
 [[package]]

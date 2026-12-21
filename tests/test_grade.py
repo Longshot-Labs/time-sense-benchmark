@@ -6,8 +6,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from timesense import grade
-from timesense.cases import sha
+from timesense.benchmarks import grade
+from timesense.benchmarks.cases import sha
 
 
 class ProGradeTests(unittest.TestCase):
