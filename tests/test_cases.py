@@ -318,9 +318,17 @@ class HarborSandboxTests(unittest.TestCase):
             sandbox.freeze("builder", "head")
         commands = [call.args for call in docker.call_args_list]
         self.assertEqual([cmd[0] for cmd in commands], ["pause", "commit", "unpause", "run", "image"])
+        self.assertEqual(docker.call_args_list[1].kwargs["timeout"], 600)
+        self.assertEqual(docker.call_args_list[3].kwargs["timeout"], 120)
         for flag in ("--network=none", "--cap-drop=ALL", "--security-opt=no-new-privileges", "1000:1000"):
             self.assertIn(flag, commands[3])
         self.assertEqual(commands[-1], ("image", "rm", "sha256:snapshot"))
+
+    def test_snapshot_timeout_unpauses_without_grading_a_live_workspace(self):
+        error = subprocess.TimeoutExpired(["docker", "commit"], 600)
+        with docker_failure("commit", error) as docker, self.assertRaises(subprocess.TimeoutExpired):
+            sandbox.freeze("builder", "head")
+        self.assertEqual([call.args[0] for call in docker.call_args_list], ["pause", "commit", "unpause"])
 
     def test_freeze_cleans_up_on_docker_failure(self):
         for step, expected in (("commit", ["pause", "commit", "unpause"]),
@@ -377,7 +385,8 @@ class HarborSandboxTests(unittest.TestCase):
                 sandbox.materialize(case, out)
             loaded = Task(out)
             self.assertIn("AgentTimeoutError", sandbox.SKIP_GRADE)
-            self.assertEqual(loaded.config.agent.timeout_sec, sandbox.CAP + 4 * sandbox.LIFECYCLE_TIMEOUT)
+            self.assertEqual(loaded.config.agent.timeout_sec,
+                             sandbox.CAP + sandbox.COMMIT_TIMEOUT + 4 * sandbox.LIFECYCLE_TIMEOUT)
             self.assertEqual(loaded.config.environment.docker_image, case.image)
             self.assertEqual(loaded.config.verifier.environment_mode, "separate")
             self.assertEqual(len(loaded.config.verifier.collect), 1)

@@ -26,6 +26,8 @@ from timesense.models.clients import output_hash
 JOBS = catalog.WORKSPACE / "jobs/swe-bench-pro-v2"
 PIDS = 512
 LIFECYCLE_TIMEOUT = 120
+# Docker copies the entire writable layer, including build caches, after the solver clock stops.
+COMMIT_TIMEOUT = 10 * 60
 REPO = "/work/repo"
 USER = "1000:1000"
 
@@ -109,7 +111,7 @@ def freeze(cid, base):
     docker("pause", cid)
     try:
         try:
-            image = docker("commit", cid, timeout=LIFECYCLE_TIMEOUT).decode().strip()
+            image = docker("commit", cid, timeout=COMMIT_TIMEOUT).decode().strip()
         finally:
             docker("unpause", cid)
         return docker(
@@ -144,7 +146,7 @@ def _task_config(image, collect):
         }]
     return toml.dumps({
         "schema_version": "1.4",
-        "agent": {"user": "1000", "timeout_sec": CAP + 4 * LIFECYCLE_TIMEOUT},
+        "agent": {"user": "1000", "timeout_sec": CAP + COMMIT_TIMEOUT + 4 * LIFECYCLE_TIMEOUT},
         "environment": {"docker_image": image, "cpus": CPU, "memory_mb": MEMORY},
         "verifier": verifier,
     }).encode()
