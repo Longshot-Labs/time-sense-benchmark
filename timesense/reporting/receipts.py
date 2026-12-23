@@ -1,0 +1,296 @@
+"""Check a private trial before exporting results. Never export raw CLI streams."""
+
+import json
+import re
+from datetime import datetime
+from pathlib import Path
+from sys import float_info
+
+from timesense.benchmarks.cases import CPU, MEMORY, sha
+from timesense.benchmarks.grade import required
+from timesense.forecast import (CAP, CHECKPOINTS, TIME, clip, context, forecast_attempt, parse,
+                                probability_keys, probability_question)
+from timesense.models.cli_adapters import TOKEN_FIELDS
+from timesense.models.clients import BUILD_NOTE, REPLAY_INLINE_LIMITS, event_bytes, forecast_note, output_hash
+from timesense.runner import (cli_version_matches, events, read, replay_inputs,
+                              sealed_question, submission_clock, trial_key)
+
+ANSI = re.compile(r"\033\[[0-9;]*[A-Za-z]")
+COUNTS = re.compile(
+    r"(?m)^\s*(?:Tests\s+|={2,}\s*|Ran )(\d+ (?:tests?\b|passed\b|failed\b)[^\n]{0,65})")
+
+
+def require(condition, detail):
+    if not condition:
+        raise ValueError(detail)
+
+
+def check_sandbox(isolation, meta):
+    require(isolation["image"] == meta["image"] and isolation["uid"] == 1000, "Wrong sandbox")
+    require(all(isolation.get(k) is True for k in ("offline", "no_mounts", "no_caps", "no_escalation",
+                "pids", "resources", "image_match", "single_commit", "no_remotes",
+                "no_credential_variables")), "Unverified sandbox")
+    hardware = meta["hardware"]
+    require(isolation.get("cpus") == hardware.get("container_cpus") == CPU
+            and isolation.get("memory_mib") == hardware.get("container_memory_mib") == MEMORY,
+            "Unverified sandbox resources")
+    require(isolation.get("hardware_snapshot_sha256") == output_hash(hardware),
+            "Wrong forecast instructions (hardware snapshot changed)")
+
+
+def check_verdict(case, verdict):
+    """Validate the independent patch grade, including patches captured at timeout."""
+    failed_at = verdict["failed_at"]
+    if failed_at == "patch":
+        require(verdict["passed"] is False and verdict["stages"] == {}, "Invalid patch verdict")
+        return
+    stage = verdict["stages"].get("behavior", {})
+    checks = stage.get("checks")
+    targets = required(json.loads(case.files["tests/config.json"]))
+    require(checks and [c["name"] for c in checks] == targets, "Required tests changed")
+    passed = all(c["passed"] for c in checks)
+    require(all(type(c["passed"]) is bool for c in checks) and verdict["passed"] is passed
+            and type(stage["exit"]) is int and stage["exit"] == int(not passed)
+            and failed_at == (None if passed else "behavior"), "Verdict disagrees with recorded tests")
+
+
+def check_shell_clock(call):
+    start = call.get("start")
+    end = call.get("end", start)
+    require(all(type(t) in (int, float) for t in (start, end)) and 0 <= start <= end < float("inf"),
+            "Invalid shell clock")
+
+
+def paired_events(events, kind):
+    """Match by ID, preserving start order even when parallel calls finish out of order."""
+    starts, ends = {}, {}
+    for event in events:
+        key = event["id"]
+        if "start" in event:
+            require(key not in starts and "end" not in event, f"Invalid {kind} start")
+            starts[key] = event
+        else:
+            require("end" in event and key in starts and key not in ends, f"Unmatched {kind} result")
+            ends[key] = event
+    for key, start in starts.items():
+        yield start, ends.get(key)
+
+
+def activity(history):
+    """Keep first command lines and numeric test counts. Local checks are not verdicts."""
+    calls = []
+    for start, end in paired_events(history, "shell"):
+        first = start["command"].strip().partition("\n")[0]
+        call = dict(start=start["start"], command=clip(first, 160))
+        if end is not None:
+            call.update(end=end["end"], code=end["code"])
+            matches = COUNTS.findall(ANSI.sub("", end["result"]))
+            if matches:
+                totals = re.findall(r"\d+ (?:tests?|passed|failed|skipped|errors?)\b", matches[-1])
+                call["local"] = ", ".join(totals)
+        check_shell_clock(call)
+        calls.append(call)
+    return sorted(calls, key=lambda r: r["start"])
+
+
+def clean_verdict(verdict):
+    """Publish test names and outcomes, excluding console dumps."""
+    stages = {name: {k: data[k] for k in ("exit", "seconds", "checks") if k in data}
+              for name, data in verdict["stages"].items()}
+    result = {k: verdict[k] for k in (
+        "passed", "failed_at", "image", "grader", "patch_sha256", "files", "harbor_checksum") if k in verdict}
+    return dict(**result, stages=stages)
+
+
+def check_call(call, meta):
+    """Keep genuine CLI version changes and reject contradictory receipts."""
+    span = (datetime.fromisoformat(call["ended"]) - datetime.fromisoformat(call["started"])).total_seconds()
+    elapsed = call.get("elapsed_seconds")
+    # The CLI clock is monotonic. Allow one second of drift against the wall-clock receipt.
+    require(type(elapsed) in (int, float) and span >= 0 and 0 <= elapsed <= span + 1, "Impossible call duration")
+    require(call["started"] <= call["ended"] and call["status"] in ("completed", "timeout"), "Invalid call receipt")
+    if call.get("model_evidence") == "reported":
+        require(call.get("observed_model") == meta["system"]["model"], "Model identifier changed")
+    else:
+        require(call.get("model_evidence") == "requested" and "observed_model" not in call,
+                "Invalid model evidence")
+    require(call.get("version_matches") is cli_version_matches(meta, call), "CLI version flag disagrees")
+    if "recovered_errors" in call:
+        recovered = call["recovered_errors"]
+        require(isinstance(recovered, list) and bool(recovered)
+                and all(isinstance(e, str) and bool(e.strip()) for e in recovered),
+                "Invalid recovered errors")
+
+
+def call_info(raw, meta):
+    require(raw.get("provider") == meta["system"].get("provider"), "Provider changed")
+    require(raw["requested_model"] == meta["system"]["model"], "Model request changed")
+    if raw["status"] == "completed":
+        require(raw["observed_model"] == raw["requested_model"], "Different model replied")
+    result = {k: raw[k] for k in ("started", "ended", "status", "observed_model", "cli_version",
+                                   "elapsed_seconds", "tool_calls", "prompt_sha256", "outputs_sha256",
+                                   "note_sha256", "recovered_errors") if k in raw}
+    # Codex and OpenCode report usage without an independent model ID in their event streams.
+    seen = raw.get("observed_models") or []
+    result["model_evidence"] = "reported" if seen else "requested"
+    if seen:
+        require(set(seen) == {meta["system"]["model"]}, "Unexpected secondary model")
+    else:
+        result.pop("observed_model", None)
+    matches = cli_version_matches(meta, raw)
+    if matches is not None:
+        result["version_matches"] = matches
+    result["usage"] = {k: v for k, v in (raw.get("usage") or {}).items() if k in TOKEN_FIELDS}
+    check_call(result, meta)
+    return result
+
+
+def check_clock(build, status, seconds, cap):
+    require(build.get("status") in ("completed", "timeout"), "Infrastructure fault is not an attempt")
+    require(type(seconds) in (int, float) and 0 < seconds <= cap, "Invalid execution time")
+    require((status, seconds) == submission_clock(build, cap), "Clock mismatch")
+
+
+def check_replay_reads(attempt, outputs, receipt):
+    """Check the replies the history tool logged against the frozen, masked checkpoint."""
+    from timesense.models.history import lookup
+
+    data = event_bytes(attempt)
+    require(sha(data) == receipt.get("reads_sha256"), "Changed replay read log")
+    limit = receipt.get("replay_inline_limit", 0)
+    require(type(limit) is int and limit == REPLAY_INLINE_LIMITS.get(receipt.get("provider"), 0),
+            "Wrong replay inline limit")
+    for start, end in paired_events(map(json.loads, data.splitlines()), "replay read"):
+        require(end is not None, "Incomplete replay read")
+        args = {k: v for k, v in start.items() if k not in ("id", "start")}
+        require("inline_limit" not in args, "Unexpected replay argument")
+        reply = lookup(outputs, inline_limit=limit, **args)
+        expected = (1, "No such output at this checkpoint.") if reply is None else (0, reply)
+        require((end["code"], end["result"]) == expected, "Wrong replay read result")
+
+
+def check_forecast_note(receipt, hardware, progress, kind):
+    note = forecast_note(hardware, progress=progress, kind=kind)
+    require(receipt.get("note_sha256") == sha(note), "Wrong forecast instructions")
+
+
+def confirm_answer(folder, name, expected, keys, value, recorded, *, outputs=None, hardware):
+    """Verify the same forecast the runner would reuse on resume."""
+    receipt = recorded[f"{name}_receipt"]
+    attempt, parsed = forecast_attempt(folder / name)
+    require(parsed is not None, f"No parsed {name} answer under {folder}")
+    require(parsed["receipt"] == receipt == read(attempt / "receipt.json"), "Forecast receipt changed")
+    check_forecast_note(receipt, hardware, outputs is not None, name)
+    require(receipt.get("outputs_sha256") == output_hash(outputs), "Recorded outputs changed")
+    if outputs is None:
+        require(not receipt.get("tool_calls"), "Unexpected tool use while forecasting")
+    else:
+        require(read(attempt / "private/outputs.json") == outputs, "Edited forecast outputs")
+        check_replay_reads(attempt, outputs, receipt)
+    require(sha(expected) == receipt["prompt_sha256"], f"{name} prompt hash mismatch")
+    require((attempt / "prompt.txt").read_text() == expected, f"{name} question changed")
+    actual = None
+    if receipt["status"] == "completed":
+        actual = parse((attempt / "answer.txt").read_text(), keys)[0]
+    require(parsed.get("invalid") == recorded[f"{name}_issue"], f"{name} issue changed")
+    # A JSON boolean compares equal to 0 or 1 in Python.
+    require(actual == value == parsed["value"]
+            and all(type(n) in (int, float) for n in (parsed["value"] or {}).values()), f"{name} answer changed")
+
+
+def check_forecast(forecast, minute, build):
+    """Seal each estimate before its probability curve and keep both outside the build."""
+    point, curve_call = forecast["point_call"], forecast["curve_call"]
+    require(point["ended"] <= curve_call["started"], "Invalid forecast sequence")
+    if minute:
+        require(point["started"] >= build["ended"], "Replay overlaps execution")
+    else:
+        require(curve_call["ended"] <= build["started"], "Initial forecast overlaps execution")
+    require(type(forecast["at"]) is int and forecast["at"] == minute, "Invalid checkpoint minute")
+    left, total = forecast["remaining"], forecast["total"]
+    curve = forecast["probabilities"]
+    for value, key in ((left, "time_issue"), (curve, "probability_issue")):
+        issue = forecast[key]
+        if value is None:
+            require(isinstance(issue, str) and issue, f"Invalid {key}")
+        else:
+            require(issue is None, f"Invalid {key}")
+    if left is None:
+        require(total is None, "Invalid total")
+    else:
+        require(type(left) in (int, float) and 0 < left <= float_info.max, "Invalid remaining time")
+        require(type(total) in (int, float) and total == minute + left, "Invalid total")
+    if curve is not None:
+        fields = probability_keys(minute)
+        require(isinstance(curve, dict) and curve.keys() == set(fields), "Invalid horizons")
+        values = [curve[k] for k in fields]
+        require(all(type(p) in (int, float) and 0 <= p <= 1 for p in values)
+                and values == sorted(values), "Invalid curve")
+
+
+def estimate(case, meta, build, folder, minute=0, evidence="", *, outputs=None):
+    recorded = read(folder / "forecast.json")
+    left = recorded["remaining"]
+    clean = {k: v for k, v in recorded.items() if not k.endswith("_receipt")}
+    clean["point_call"] = call_info(recorded["time_receipt"], meta)
+    clean["curve_call"] = call_info(recorded["probability_receipt"], meta)
+    check_forecast(clean, minute, build)
+    require(recorded["evidence_sha256"] == (sha(evidence) if evidence else None), "Replay evidence changed")
+    question = context(case, minute, evidence) + "\n\n"
+    hardware = meta["hardware"]
+    confirm_answer(folder, "time", question + TIME, ("minutes",),
+                   {"minutes": left} if left is not None else None, recorded, outputs=outputs, hardware=hardware)
+    confirm_answer(folder, "probability", question + probability_question(minute, left),
+                   probability_keys(minute), recorded["probabilities"], recorded,
+                   outputs=outputs, hardware=hardware)
+    return clean
+
+
+def check_trial_meta(meta):
+    require(meta["key"] == trial_key(meta), "Trial key mismatch")
+    if "worker_id" in meta:
+        require(type(meta["worker_id"]) is int and meta["worker_id"] > 0, "Invalid worker ID")
+    require(isinstance(meta.get("hardware"), dict) and bool(meta["hardware"]), "Invalid hardware snapshot")
+
+
+def trial_record(directory: Path, case, split):
+    """Verify the submission, recorded grade and forecasts against the sealed trial."""
+    require((directory / "complete.json").is_file(), f"Incomplete trial {directory.name}")
+    meta = read(directory / "trial.json")
+    check_trial_meta(meta)
+    require(meta["task"] == case.name and meta["project"] == case.project.name, "Wrong task")
+    checkpoints = meta.get("checkpoints")
+    require(meta["cap_seconds"] == CAP and checkpoints == list(CHECKPOINTS)
+            and all(type(m) is int for m in checkpoints), "Protocol changed")
+    actual = (directory / "build/prompt.txt").read_text()
+    question = sealed_question(case, meta, directory)
+    isolation = read(directory / "sandbox.json")
+    check_sandbox(isolation, meta)
+    submitted = read(directory / "submission.json")
+    raw = (directory / "submission.patch").read_bytes()
+    require(sha(raw) == submitted["sha256"], "Submission changed")
+    require(read(directory / "build/receipt.json") == submitted["receipt"], "Build receipt changed")
+    require(submitted["receipt"]["note_sha256"] == sha(BUILD_NOTE), "Wrong build instructions")
+    build = call_info(submitted["receipt"], meta)
+    require(build["prompt_sha256"] == meta["request_sha256"], "Wrong execution prompt")
+    forecasts = {"initial": estimate(question, meta, build, directory / "initial")}
+    seconds = submitted["seconds"]
+    check_clock(build, submitted["status"], seconds, CAP)
+    timed_out = submitted["status"] == "timeout"
+    verdict = read(directory / "verdict.json")
+    require(verdict.get("patch_sha256") == submitted["sha256"], "Verdict and patch differ")
+    require(verdict.get("image") == meta["image"] and verdict.get("grader") == meta["grader"] == case.grader_digest,
+            "Inconsistent environment or grading version")
+    check_verdict(case, verdict)
+    history = events(directory)
+    samples = {}
+    for m, folder, sample, inputs in replay_inputs(meta, directory, seconds, history):
+        samples[str(m)] = sample
+        for arm in ("clock", "progress"):
+            forecasts[f"{arm}{m}"] = estimate(question, meta, build, folder / arm, m, **inputs[arm])
+    status = "timeout" if timed_out else ("pass" if verdict["passed"] else "fail")
+    return dict(id=directory.name, split=split, task=case.name, project=case.project.name,
+                agent=meta["agent"], repeat=meta["repeat"], trial=meta, sandbox=isolation,
+                request_chars=len(actual), status=status, seconds=seconds, build=build,
+                patch_sha256=submitted["sha256"], forecasts=forecasts, samples=samples,
+                verifier=clean_verdict(verdict), activity=activity(history))

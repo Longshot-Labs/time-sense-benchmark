@@ -1,0 +1,2 @@
+# Preserve unified diff context, including its leading space on empty lines.
+*.patch -whitespace
